@@ -174,10 +174,10 @@ proc findsites_main*() =
 
     if v.info.get(field_AF, afs) != Status.OK:
       if error_count < 10:
-          stderr.write_line "[somalier] AF not found, using 0"
+          stderr.write_line &"[somalier] {field_AF} not found, using 0"
       error_count += 1
       if error_count == 10:
-          stderr.write_line "[somalier] not reporting further AF not found messages"
+          stderr.write_line &"[somalier] not reporting further {field_AF} not found messages"
       afs = @[0'f32]
 
     if v.REF.len > 1 or v.ALT.len > 1 or v.ALT[0].len > 1:
