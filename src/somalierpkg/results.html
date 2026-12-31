@@ -63,7 +63,8 @@
                             <option value="shared_hets" title="the number of sites where both samples are heterozygotes">Shared hets</option>
                             <option value="shared_hom_alts" title="the number of sites where both samples are homozygous alternate">Shared hom-alts</option>
                             <option value="concordance" title="Genotype concordance using the sample with more callable homozygous sites as reference">Concordance</option>
-                            <option value="relatedness" title="relatedness of a pair of samples (2*kinship coefficient")>Relatedness</option>
+                            <option value="relatedness" title="relatedness of a pair of samples (2*kinship coefficient)">Relatedness</option>
+                            <option value="robust_relatedness" title="inbreeding- and symmetric-dropout-robust relatedness">Robust relatedness</option>
                             <option value="ibs0" title="the number of sites where one sample is hom-ref and another is hom-alt" selected>IBS0</option>
                             <option value="ibs2" title="the number of sites where the samples have the same genotype">IBS2</option>
                         </select>
@@ -78,7 +79,8 @@
                             <option value="shared_hets" title="the number of sites where both samples are heterozygotes">Shared hets</option>
                             <option value="shared_hom_alts" title="the number of sites where both samples are homozygous alternate">Shared hom-alts</option>
                             <option value="concordance" title="Genotype concordance using the sample with more callable homozygous sites as reference">Concordance</option>
-                            <option value="relatedness" title="relatedness of a pair of samples (2*kinship coefficient")>Relatedness</option>
+                            <option value="relatedness" title="relatedness of a pair of samples (2*kinship coefficient)">Relatedness</option>
+                            <option value="robust_relatedness" title="inbreeding- and symmetric-dropout-robust relatedness">Robust relatedness</option>
                             <option value="ibs0" title="the number of sites where one sample is hom-ref and another is hom-alt">IBS0</option>
                             <option value="ibs2" title="the number of sites where the samples have the same genotype" selected>IBS2</option>
                         </select>
@@ -222,7 +224,7 @@ function set_xy_data_by_group(input, metric, is_x, scale) {
         if(is_x) {
             c.x = c[metric]
             c.showlegend = i < input.length - 1 && c.x.length > 0;
-            if(scale && c.x && metric != "relatedness" && metric != "concordance") {
+            if(scale && c.x && metric != "relatedness" && metric != "robust_relatedness" && metric != "concordance") {
                 c.x = c.x.slice()
                 for(var k=0; k< c.x.length; k++){
                    c.x[k] = c.x[k] / c.n[k]
@@ -231,7 +233,7 @@ function set_xy_data_by_group(input, metric, is_x, scale) {
         } else {
            c.y = c[metric]
            c.showlegend =i < input.length - 1 &&  c.y.length > 0;
-            if(scale && c.y && metric != "concordance" && metric != "relatedness") {
+            if(scale && c.y && metric != "concordance" && metric != "relatedness" && metric != "robust_relatedness") {
                 c.y = c.y.slice()
                 for(var k=0; k< c.y.length; k++){
                    c.y[k] = c.y[k] / c.n[k]
@@ -478,11 +480,11 @@ jQuery('#plotay_select, #plotax_select, #n_scale').on('change', function() {
 
     layout_a.yaxis.title = jQuery("#plotay_select option:selected").text();
     var yv = jQuery('#plotay_select').val()
-    if(scale && yv != "relatedness" && yv != "concordance") { layout_a.yaxis.title = "Scaled " + layout_a.yaxis.title }
+    if(scale && yv != "relatedness" && yv != "robust_relatedness" && yv != "concordance") { layout_a.yaxis.title = "Scaled " + layout_a.yaxis.title }
 
     var xv = jQuery('#plotax_select').val()
     layout_a.xaxis.title = jQuery("#plotax_select option:selected").text();
-    if(scale && xv != "relatedness" && xv != "concordance") { layout_a.xaxis.title = "Scaled " + layout_a.xaxis.title }
+    if(scale && xv != "relatedness" && xv != "robust_relatedness" && xv != "concordance") { layout_a.xaxis.title = "Scaled " + layout_a.xaxis.title }
     Plotly.react(pa, input, layout_a)
     select_and_hover()
 })

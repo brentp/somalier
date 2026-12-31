@@ -32,6 +32,7 @@ proc push*(s: var RunningStat, x: int) {.inline.} =
   s.push(x.toFloat)
 
 proc standardDeviation*(s: RunningStat): float =
+  if s.n == 0: return 0.0
   result = sqrt(s.mom2 / toFloat(s.n))
 
 when isMainModule:
