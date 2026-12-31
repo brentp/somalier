@@ -194,8 +194,8 @@ somalier relate --sites sites.hg38.vcf.gz extracted/*.somalier
 
 In addition to the KING-robust `relatedness` column, `pairs.tsv` includes a
 `robust_relatedness` column (also selectable as an X or Y axis in the interactive
-HTML relatedness plot). It uses the IBS0/IBS2 contrast
-`(n + IBS0 - IBS2 + shared_hets) / (2 * H0)`, where `H0` is the expected
+HTML relatedness plot). It computes
+`2 - (n + IBS0 - IBS2 + shared_hets) / H0`, where `H0` is the expected
 heterozygosity over jointly called sites estimated from panel/cohort allele
 frequencies and (for cohorts with at least 100 unrelated samples) cohort ancestry
 PCs.
