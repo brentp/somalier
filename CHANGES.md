@@ -1,3 +1,8 @@
+v0.3.8
+======
++ `relate` now outputs `robust_relatedness` in `pairs.tsv` and as an axis choice in the interactive HTML relatedness plot (inbreeding-, symmetric-dropout-, contamination-, and ancestry-robust relatedness; requires `--sites`)
++ fix field name reported when AF field is missing (#176)
+
 v0.3.7
 ======
 + ensures that the correct AF and AN fields are written in `find-sites` (thanks @johanneskoester)
