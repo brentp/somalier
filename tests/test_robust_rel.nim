@@ -1,0 +1,221 @@
+import math
+import unittest
+
+import somalierpkg/bitset
+import somalierpkg/robust_rel
+
+proc make_genotypes(calls: openArray[int8]): genotypes =
+  result.hom_ref = create_bitset(calls.len)
+  result.het = create_bitset(calls.len)
+  result.hom_alt = create_bitset(calls.len)
+  for site, genotype in calls:
+    case genotype
+    of 0: result.hom_ref.set(site)
+    of 1: result.het.set(site)
+    of 2: result.hom_alt.set(site)
+    else: discard
+
+proc ibs_and_robust(m: RobustModel, a, b: genotypes, i = 0, j = 1): tuple[king, robust: float64] =
+  let ir = a.IBS(b)
+  let king = 2.0 * (ir.shared_hets.float64 - 2.0 * ir.IBS0.float64) /
+    max(1, min(uint16.high.int32, ir.het_ab)).float64
+  let rob = m.robust_relatedness(a.to_robust_view, b.to_robust_view,
+    ir.N.uint16, ir.IBS0.uint16, ir.IBS2.uint16, ir.shared_hets.uint16, i, j)
+  (king, rob)
+
+suite "robust relatedness":
+  test "cancels inbreeding and symmetric het dropout":
+    let
+      clean = make_genotypes([0'i8, 1, 1, 2])
+      degraded = make_genotypes([0'i8, 1, 0, 2])
+      model = init_robust_model([0.5'f32, 0.5'f32, 0.5'f32, 0.5'f32])
+      res = ibs_and_robust(model, clean, degraded)
+    check abs(res.king - (2.0 / 3.0)) < 1e-6
+    check abs(res.robust - 1.0) < 1e-6
+
+    let
+      inb_a = make_genotypes([0'i8, 0, 2, 2])
+      inb_b = make_genotypes([0'i8, 2, 0, 2])
+      u_res = ibs_and_robust(model, inb_a, inb_b)
+    check abs(u_res.robust - 0.0) < 1e-6
+
+    var sym_a, sym_b: seq[int8]
+    let counts_a = [0'i8, 0, 0, 1, 1, 2, 2, 2]
+    for ga in counts_a:
+      for gb in counts_a:
+        sym_a.add(ga)
+        sym_b.add(gb)
+    var afs64 = newSeq[float32](64)
+    for af in afs64.mitems: af = 0.5'f32
+    let
+      sa = make_genotypes(sym_a)
+      sb = make_genotypes(sym_b)
+      sym_res = ibs_and_robust(init_robust_model(afs64), sa, sb)
+    check sym_res.king < -0.5
+    check abs(sym_res.robust - 0.0) < 1e-6
+
+  test "computes H0 over jointly called sites only":
+    var ca, cb: seq[int8]
+    var afs: seq[float32]
+    let g_probs = [(0'i8, 81), (1'i8, 18), (2'i8, 1)]
+    for (ga, na) in g_probs:
+      for (gb, nb) in g_probs:
+        for _ in 0 ..< na * nb:
+          ca.add(ga)
+          cb.add(gb)
+          afs.add(0.1'f32)
+    for _ in 0 ..< 10_000:
+      ca.add(-1'i8)
+      cb.add(-1'i8)
+      afs.add(0.5'f32)
+    let
+      sa = make_genotypes(ca)
+      sb = make_genotypes(cb)
+      res = ibs_and_robust(init_robust_model(afs), sa, sb)
+    check abs(res.king) < 1e-6
+    check abs(res.robust) < 1e-6
+
+  test "avoids uint16 het_ab clamp":
+    const n_sites = 40_000
+    var calls = newSeq[int8](n_sites)
+    var afs = newSeq[float32](n_sites)
+    for i in 0 ..< n_sites:
+      calls[i] = 1'i8
+      afs[i] = 0.5'f32
+    let
+      val = make_genotypes(calls)
+      ir = val.IBS(val)
+      res = ibs_and_robust(init_robust_model(afs), val, val)
+    check min(uint16.high.int32, ir.het_ab).uint16 == uint16.high
+    check abs(res.robust - 0.0) < 1e-6
+
+  test "documents reference-biased dropout and AF mismatch bias":
+    var rb_a, rb_b: seq[int8]
+    let vals = [0'i8, 0, 0, 2]
+    for ga in vals:
+      for gb in vals:
+        rb_a.add(ga)
+        rb_b.add(gb)
+    var afs16 = newSeq[float32](16)
+    for af in afs16.mitems: af = 0.5'f32
+    let
+      sa = make_genotypes(rb_a)
+      sb = make_genotypes(rb_b)
+      rb_res = ibs_and_robust(init_robust_model(afs16), sa, sb)
+    check abs(rb_res.robust - 0.5) < 1e-6
+
+    var ma, mb: seq[int8]
+    var afs_wrong: seq[float32]
+    let p20 = [(0'i8, 64), (1'i8, 32), (2'i8, 4)]
+    for (ga, na) in p20:
+      for (gb, nb) in p20:
+        for _ in 0 ..< na * nb:
+          ma.add(ga)
+          mb.add(gb)
+          afs_wrong.add(0.5'f32)
+    let
+      sma = make_genotypes(ma)
+      smb = make_genotypes(mb)
+      m_res = ibs_and_robust(init_robust_model(afs_wrong), sma, smb)
+    check abs(m_res.king) < 1e-6
+    check abs(m_res.robust - 0.72) < 1e-5
+
+  test "PC-adjusted H0 accounts for jointly called sites and clamps to [0, 1]":
+    var ca, cb: seq[int8]
+    var afs = newSeq[float32](20_000)
+    var site_w = newSeq[float32](20_000)
+    let p10 = [(0'i8, 81), (1'i8, 18), (2'i8, 1)]
+    for (ga, na) in p10:
+      for (gb, nb) in p10:
+        for _ in 0 ..< na * nb:
+          ca.add(ga)
+          cb.add(gb)
+    for s in 0 ..< 10_000:
+      afs[s] = 0.5'f32
+      site_w[s] = 0.4'f32
+    for s in 10_000 ..< 20_000:
+      ca.add(-1'i8)
+      cb.add(-1'i8)
+      afs[s] = 0.5'f32
+      site_w[s] = 0.0'f32
+    var model = init_robust_model(afs)
+    model.n_pcs = 1
+    model.site_w = site_w
+    model.u_scores = @[-1.0'f32, -1.0'f32]
+    let
+      sa = make_genotypes(ca)
+      sb = make_genotypes(cb)
+      res = ibs_and_robust(model, sa, sb)
+    check abs(res.king) < 1e-6
+    check abs(res.robust) < 1e-5
+
+    var clamp_model = init_robust_model([0.5'f32, 0.5'f32, 0.5'f32, 0.5'f32])
+    clamp_model.n_pcs = 1
+    clamp_model.site_w = @[0.4'f32, 0.4'f32, 0.0'f32, 0.0'f32]
+    clamp_model.u_scores = @[-5.0'f32, -5.0'f32]
+    let
+      ca4 = make_genotypes([0'i8, 0, 0, 2])
+      cb4 = make_genotypes([0'i8, 0, 2, 0])
+      h0 = clamp_model.joint_expected_het(ca4.to_robust_view, cb4.to_robust_view, 4, 0, 1)
+    check abs(h0 - 1.0) < 1e-6
+
+  test "select_unrelated_subset excludes blank and low-call-rate samples":
+    var blank_calls = newSeq[int8](200)
+    var valid_calls_a = newSeq[int8](200)
+    var valid_calls_b = newSeq[int8](200)
+    for i in 0 ..< 200:
+      blank_calls[i] = -1'i8
+      valid_calls_a[i] = (i mod 3).int8
+      valid_calls_b[i] = ((i + 1) mod 3).int8
+    let
+      s_blank = make_genotypes(blank_calls)
+      s_a = make_genotypes(valid_calls_a)
+      s_b = make_genotypes(valid_calls_b)
+      views = @[s_blank.to_robust_view, s_a.to_robust_view, s_b.to_robust_view]
+      names = @["BLANK", "SAMP_A", "SAMP_B"]
+      unrel = select_unrelated_subset(views, names, 200)
+    check 0 notin unrel
+    check 1 in unrel
+    check 2 in unrel
+
+  test "monomorphic jointly called sites return NaN even with adaptive AF or missing polymorphic sites":
+    var ca = newSeq[int8](2000)
+    var cb = newSeq[int8](2000)
+    var afs = newSeq[float32](2000)
+    for s in 0 ..< 1000:
+      ca[s] = 0'i8
+      cb[s] = 0'i8
+      afs[s] = 0.0'f32
+    for s in 1000 ..< 2000:
+      ca[s] = -1'i8
+      cb[s] = -1'i8
+      afs[s] = 0.2'f32
+    let
+      sa = make_genotypes(ca)
+      sb = make_genotypes(cb)
+      res = ibs_and_robust(init_robust_model(afs), sa, sb)
+    check res.robust.classify == fcNan
+
+    var cohort = newSeq[genotypes](120)
+    var views = newSeq[robust_genotype_view](120)
+    var names = newSeq[string](120)
+    var panel_afs = newSeq[float32](2510)
+    for s in 0 ..< 10: panel_afs[s] = 0.0'f32
+    for s in 10 ..< 2510: panel_afs[s] = 0.5'f32
+    var state = 99'u64
+    for i in 0 ..< 120:
+      var g = newSeq[int8](2510)
+      for s in 0 ..< 10: g[s] = 0'i8
+      for s in 10 ..< 2510:
+        state = state * 6364136223846793005'u64 + 1442695040888963407'u64
+        let a = int((state shr 33) and 1'u64)
+        let b = int((state shr 34) and 1'u64)
+        g[s] = (a + b).int8
+      cohort[i] = make_genotypes(g)
+      views[i] = cohort[i].to_robust_view
+      names[i] = "S" & $i
+    let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 0)
+    check fit.used_adaptive_af
+    for s in 0 ..< 10:
+      check fit.site_p[s] == 0.0'f32
+      check fit.site_2pq[s] == 0.0

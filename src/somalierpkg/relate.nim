@@ -3,6 +3,7 @@ import strformat
 import random
 import bitops
 import bitset
+import ./robust_rel
 import times
 import streams
 import algorithm
@@ -69,6 +70,7 @@ type relation = object
   x_ibs0: uint16
   x_ibs2: uint16
   n: uint16
+  robust_rel: float64
 
 
 ## structure for fast small json for plotly
@@ -86,6 +88,7 @@ type relations = object
   shared_hom_alts: seq[uint16]
   concordance: seq[float32]
   relatedness: seq[float32]
+  robust_relatedness: seq[float32]
   n: seq[uint16]
 
 proc clamp01(x: float32): float32 {.inline.} =
@@ -162,6 +165,7 @@ proc add*(rt: var seq[relations], rel: relation, expected_relatedness: float) =
       r.shared_hom_alts.add(rel.shared_hom_alts)
       r.concordance.add(rel.concordance)
       r.relatedness.add(rel.rel)
+      r.robust_relatedness.add(rel.robust_rel.float32)
       r.n.add(rel.n)
       added = true
       break
@@ -174,10 +178,11 @@ proc add*(rt: var seq[relations], rel: relation, expected_relatedness: float) =
     rt.add(rel, expected_relatedness)
 
 
-const header = "$sample_a\t$sample_b\t$relatedness\t$ibs0\t$ibs2\t$concordance\t$hets_a\t$hets_b\t$hets_ab\t$shared_hets\t$hom_alts_a\t$hom_alts_b\t$shared_hom_alts\t$n\t$x_ibs0\t$x_ibs2\t$expected_relatedness"
+const header = "$sample_a\t$sample_b\t$relatedness\t$ibs0\t$ibs2\t$concordance\t$hets_a\t$hets_b\t$hets_ab\t$shared_hets\t$hom_alts_a\t$hom_alts_b\t$shared_hom_alts\t$n\t$x_ibs0\t$x_ibs2\t$expected_relatedness\t$robust_relatedness"
 
 proc tsv(r: relation, expected_relatedness: float = -1.0): string =
-  result = &"{r.sample_a}\t{r.sample_b}\t{r.rel:.3f}\t{r.ibs0}\t{r.ibs2}\t{r.concordance:.3f}\t{r.hets_a}\t{r.hets_b}\t{r.het_ab}\t{r.shared_hets}\t{r.hom_alts_a}\t{r.hom_alts_b}\t{r.shared_hom_alts}\t{r.n}\t{r.x_ibs0}\t{r.xibs2}\t{expected_relatedness}"
+  let rob_str = if r.robust_rel.classify == fcNan: "NaN" else: &"{r.robust_rel:.3f}"
+  result = &"{r.sample_a}\t{r.sample_b}\t{r.rel:.3f}\t{r.ibs0}\t{r.ibs2}\t{r.concordance:.3f}\t{r.hets_a}\t{r.hets_b}\t{r.het_ab}\t{r.shared_hets}\t{r.hom_alts_a}\t{r.hom_alts_b}\t{r.shared_hom_alts}\t{r.n}\t{r.x_ibs0}\t{r.xibs2}\t{expected_relatedness}\t{rob_str}"
 
 
 proc to_sex_lookup(samples: seq[Sample]): TableRef[string, string] =
@@ -189,6 +194,26 @@ proc to_sex_lookup(samples: seq[Sample]): TableRef[string, string] =
 
 proc `%`*(v: uint16): JsonNode =
   result = JsonNode(kind: JInt, num: v.int64)
+
+proc `%`*(r: relations): JsonNode =
+  var rob_arr = newJArray()
+  for v in r.robust_relatedness:
+    if v.classify == fcNan:
+      rob_arr.add(newJNull())
+    else:
+      rob_arr.add(%v)
+  result = %*{
+    "expected_relatedness": r.expected_relatedness,
+    "text": r.text,
+    "ibs0": r.ibs0,
+    "ibs2": r.ibs2,
+    "shared_hets": r.shared_hets,
+    "shared_hom_alts": r.shared_hom_alts,
+    "concordance": r.concordance,
+    "relatedness": r.relatedness,
+    "robust_relatedness": rob_arr,
+    "n": r.n,
+  }
 
 type pair = tuple[a: string, b: string, rel: float64]
 proc `%`*(p: pair): JsonNode =
@@ -1021,12 +1046,12 @@ proc toj(sample_names: seq[string], stats: seq[Stat4], gt_counts: array[5, seq[
       "contamination_charr": charr_stats[i].contamination,
       "contamination_charr_n_sites": charr_stats[i].n_sites_usable,
 
-      "x_depth_mean": 2 * stats[i].x_dp.mean / stats[i].gtdp.mean,
+      "x_depth_mean": (if stats[i].gtdp.mean > 0: 2 * stats[i].x_dp.mean / stats[i].gtdp.mean else: 0.0),
       "x_hom_ref": stats[i].x_hom_ref + stats[i].x_hom_ref_adjustment,
       "x_het": stats[i].x_het,
       "x_hom_alt": stats[i].x_hom_alt - stats[i].x_hom_ref_adjustment,
 
-      "y_depth_mean": 2 * stats[i].y_dp.mean / stats[i].gtdp.mean,
+      "y_depth_mean": (if stats[i].gtdp.mean > 0: 2 * stats[i].y_dp.mean / stats[i].gtdp.mean else: 0.0),
     }
     ))
   result.add("]")
@@ -1176,6 +1201,16 @@ proc rel_main*() =
   var final = read_extracted(opts.extracted, min_ab, min_depth, unk2hr, opts.sites)
   let charr_stats = compute_charr_stats(final.samples, final.allele_counts,
       opts.sites, min_depth, charr_hom_rate, charr_hom_alpha)
+  # With --unknown, missing genotypes are imputed to hom-ref, which violates the
+  # HWE denominator of robust_relatedness; emit NaN in that mode.
+  let robust_model = if opts.sites != "" and not unk2hr:
+      var autosomal_views = newSeq[robust_genotype_view](final.samples.len)
+      for i in 0 ..< final.samples.len:
+        autosomal_views[i] = final.genotypes[i].to_robust_view
+      fit_robust_model(autosomal_views, final.samples,
+        readSitesWithAF(opts.sites).pop_afs)
+    else:
+      RobustModel()
   var n_samples = final.samples.len
   stderr.write_line &"[somalier] time to read files and get per-sample stats for {n_samples} samples: {cpuTime() - t0:.2f}"
   t0 = cpuTime()
@@ -1229,7 +1264,7 @@ proc rel_main*() =
   var nrels: int
   sort(groups, cmp_pair)
   for T in final.relatedness(grouped):
-    let rel = T.r
+    var rel = T.r
     npairs.inc
     var idx = groups.binarySearch((rel.sample_a, rel.sample_b, -1.0), cmp_pair)
     if idx == -1:
@@ -1272,6 +1307,10 @@ proc rel_main*() =
     let ra = rand(1'f32)
     let interesting = expected_relatedness != -1 or rr > 0.05
     if include_all or interesting or ra <= proportion_sampled:
+      rel.robust_rel = robust_model.robust_relatedness(
+        final.genotypes[T.i].to_robust_view,
+        final.genotypes[T.j].to_robust_view,
+        rel.n, rel.ibs0, rel.ibs2, rel.shared_hets, T.i, T.j)
       fh_tsv.write_line rel.tsv(expected_relatedness)
 
     if (ra > proportion_sampled) and not interesting:
