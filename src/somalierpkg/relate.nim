@@ -188,20 +188,27 @@ proc write(grouped: seq[pair], output_prefix: string) =
 
 proc add_ped_samples(grouped: var seq[pair], samples: seq[Sample],
     sample_names: seq[string]) =
-  ## samples were parsed from ped. we iterate over them and add any pair where both samples are in sample_names
+  ## samples were parsed from ped. Group by family_id first so large cohorts
+  ## stay O(sum |fam|^2) instead of quadratic across all samples.
   if samples.len == 0: return
-  var ss = initHashSet[string]()
-  for s in sample_names: ss.incl(s) # use a set for better lookup.
-  for i, sampleA in samples[0..<samples.high]:
-    if sampleA.id notin ss: continue
-    for j, sampleB in samples[i + 1..samples.high]:
-      if sampleB.id notin ss: continue
-      var rel = sampleA.relatedness(sampleB)
-      if rel <= 0: continue
-      if sampleA.id < sampleB.id:
-        grouped.add((sampleA.id, sampleB.id, rel))
-      else:
-        grouped.add((sampleB.id, sampleA.id, rel))
+  var ss = initHashSet[string](sample_names.len)
+  for s in sample_names: ss.incl(s)
+  var by_fam = initTable[string, seq[Sample]]()
+  for s in samples:
+    if s.id in ss:
+      by_fam.mgetOrPut(s.family_id, @[]).add(s)
+  for fam_samples in by_fam.values:
+    if fam_samples.len < 2: continue
+    for i in 0 ..< fam_samples.high:
+      let sampleA = fam_samples[i]
+      for j in (i + 1) .. fam_samples.high:
+        let sampleB = fam_samples[j]
+        var rel = sampleA.relatedness(sampleB)
+        if rel <= 0: continue
+        if sampleA.id < sampleB.id:
+          grouped.add((sampleA.id, sampleB.id, rel))
+        else:
+          grouped.add((sampleB.id, sampleA.id, rel))
 
 
 proc readGroups(path: string, existing_groups: var seq[pair]): seq[pair] =
@@ -254,6 +261,12 @@ proc readGroups(path: string, existing_groups: var seq[pair]): seq[pair] =
 
 proc n_samples(r: relation_matrices): int {.inline.} =
   return r.samples.len
+
+proc make_robust_view(r: relation_matrices, index: int): robust_genotype_view {.inline.} =
+  if r.autosomal_arena.len > 0:
+    to_robust_view(r.autosomal_arena, index, r.autosomal_words)
+  else:
+    r.genotypes[index].to_robust_view
 
 proc make_pair_sample(r: relation_matrices, index: int): pair_sample {.inline.} =
   if r.autosomal_arena.len > 0:
@@ -1209,9 +1222,9 @@ proc rel_main*() =
   let robust_model = if opts.sites != "" and not unk2hr:
       var autosomal_views = newSeq[robust_genotype_view](final.samples.len)
       for i in 0 ..< final.samples.len:
-        autosomal_views[i] = final.genotypes[i].to_robust_view
+        autosomal_views[i] = final.make_robust_view(i)
       fit_robust_model(autosomal_views, final.samples,
-        readSitesWithAF(opts.sites).pop_afs)
+        readSitesWithAF(opts.sites).pop_afs, adaptive_af, ancestry_pcs)
     else:
       RobustModel()
   var n_samples = final.samples.len
@@ -1311,8 +1324,8 @@ proc rel_main*() =
     let interesting = expected_relatedness != -1 or rr > 0.05
     if include_all or interesting or ra <= proportion_sampled:
       rel.robust_rel = robust_model.robust_relatedness(
-        final.genotypes[T.i].to_robust_view,
-        final.genotypes[T.j].to_robust_view,
+        final.make_robust_view(T.i),
+        final.make_robust_view(T.j),
         rel.n, rel.ibs0, rel.ibs2, rel.shared_hets, T.i, T.j)
       fh_tsv.write_line rel.tsv(expected_relatedness)
 

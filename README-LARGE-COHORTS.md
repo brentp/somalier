@@ -84,6 +84,29 @@ pairs and candidates satisfying the existing output rule. HTML is skipped when
 the sample count exceeds the compiled HTML limit because serializing every
 sample would itself become large.
 
+### `robust_relatedness` column
+
+Both exhaustive and sparse `somalier relate` emit an additional
+`robust_relatedness` column at the end of `pairs.tsv` (and expose it as
+"Robust relatedness" in the HTML relatedness plot). For each written pair it
+computes:
+
+```text
+robust_relatedness = 2 - (n + ibs0 - ibs2 + shared_hets) / H0
+```
+
+where `H0` is the expected heterozygosity summed over the pair's jointly called
+autosomal sites, using cohort-adaptive allele frequencies and clamped
+PC-adjusted individual allele frequencies when at least 100 mutually unrelated
+samples with sufficient call rate are available (falling back to `--sites`
+panel AFs otherwise). In expectation, individual inbreeding (`F > 0`) and
+allele-symmetric heterozygous dropout cancel out; reference-biased dropout and
+mismatched population AFs (when adaptive AF / ancestry PCs cannot be fit) do
+not cancel. `robust_relatedness` is informational only and does not change pair
+admission, grouping, or two-hop anchor selection. It reports `NaN` (serialized
+as `null` in HTML JSON) when `--sites` is omitted, when `-u/--unknown` is
+enabled, or when a pair has zero jointly called polymorphic sites (`H0 <= 1e-6`).
+
 ## Compile-time configuration
 
 The authoritative documentation, validation checks, units, and interactions
@@ -99,7 +122,7 @@ compile-time defines are integers.
 | `somalier_q4_projection_batch_size` | `256` | Samples per projection batch; trades working memory for throughput without changing candidates. |
 | `somalier_q4_threads` | `1` | Concurrent HNSW queries and reserved search slots. |
 | `somalier_q4_html_max_samples` | `10000` | Largest sparse cohort receiving HTML; zero disables sparse HTML. |
-| `somalier_q4_candidate_output` | empty | Optional TSV path for every admitted pair, Q4 cosine, and admission reason (`direct`, `direct_one_sided`, or `rescue`). The file is overwritten each run. |
+| `somalier_q4_candidate_output` | empty | Optional TSV path for every admitted pair, Q4 cosine (`NaN` for `two_hop`), and admission reason (`direct`, `direct_one_sided`, `rescue`, or `two_hop`). The file is overwritten each run. |
 | `usearchQ4Dimensions` | `4096` | Projection coordinates and packed-sketch size; must be positive and even. |
 | `somalier_q4_projection_seed` | `1729` | Seed for the deterministic Rademacher projection. |
 | `somalier_q4_m` | `32` | HNSW graph connectivity; affects index memory, construction, and retrieval. |
@@ -122,6 +145,11 @@ compile-time defines are integers.
 | `somalier_q4_rescue_joint_permille` | `500` | Minimum jointly called fraction of a rescue window; 500 means 50%. |
 | `somalier_q4_rescue_hom_permille` | `250` | Minimum per-sample jointly callable homozygous fraction; 250 means 25%. |
 | `somalier_q4_rescue_match_permille` | `125` | Minimum matching-homozygote fraction; 125 means 12.5%. |
+| `somalier_q4_adaptive_af` | `1` | `1` estimates cohort AFs on a mutually unrelated subset (when >= 100 unrelateds exist) to remove population-drift cosine inflation; `0` forces raw panel AFs. |
+| `somalier_q4_ancestry_pcs` | `8` | Maximum significant ancestry PCs (eigenvalue > 4x bulk mean) projected out of standardized dosages when >= 100 unrelateds exist; `0` disables. |
+| `somalier_q4_inbreeding_adjust` | `1` | `1` scales pair cosines by `sqrt(clamp(sigma2_i, 1, 2) * clamp(sigma2_j, 1, 2))` to undo `1/(1+F)` cosine attenuation in inbred populations; `0` disables. |
+| `somalier_q4_two_hop_anchors` | `12` | Strong exact-scored anchors (`rel > 0.20`) kept per sample for bounded two-hop rescue; `0` disables. |
+| `somalier_q4_two_hop_targets` | `8` | Maximum unseen two-hop targets submitted to exact scoring per sample; `0` disables. |
 
 Multiple defines can be supplied to one build:
 

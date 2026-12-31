@@ -119,7 +119,11 @@ proc score_pair*(first, second: pair_sample): pair_score =
     hom_alts_a: first.gt_counts[2],
     hom_alts_b: second.gt_counts[2],
   )
-  var het_ab: int32
+  var
+    het_ab: int32
+    first_ref_sites = 0
+    second_ref_sites = 0
+    hom_matches = 0
   for idx in 0 ..< first.autosomal.hom_ref.len:
     let
       first_hom_ref = first.autosomal.hom_ref.words[idx]
@@ -128,20 +132,25 @@ proc score_pair*(first, second: pair_sample): pair_score =
       second_hom_ref = second.autosomal.hom_ref.words[idx]
       second_het = second.autosomal.het.words[idx]
       second_hom_alt = second.autosomal.hom_alt.words[idx]
-      jointly_called = (first_hom_ref or first_het or first_hom_alt) and
-        (second_hom_ref or second_het or second_hom_alt)
+      first_known = first_hom_ref or first_het or first_hom_alt
+      second_known = second_hom_ref or second_het or second_hom_alt
+      jointly_called = first_known and second_known
       shared_hets = first_het and second_het
       shared_hom_alts = first_hom_alt and second_hom_alt
+      shared_hom_refs = first_hom_ref and second_hom_ref
+      shared_homs = shared_hom_refs or shared_hom_alts
     result.ibs0 += countSetBits(
       (first_hom_ref and second_hom_alt) or
       (first_hom_alt and second_hom_ref)).uint16
-    result.ibs2 += countSetBits(shared_hom_alts or shared_hets or
-      (first_hom_ref and second_hom_ref)).uint16
+    result.ibs2 += countSetBits(shared_homs or shared_hets).uint16
     result.shared_hets += countSetBits(shared_hets).uint16
     result.shared_hom_alts += countSetBits(shared_hom_alts).uint16
     het_ab += (countSetBits(second_het and jointly_called) +
       countSetBits(first_het and jointly_called)).int32
     result.n += countSetBits(jointly_called).uint16
+    first_ref_sites += countSetBits((first_hom_ref or first_hom_alt) and second_known).int
+    second_ref_sites += countSetBits((second_hom_ref or second_hom_alt) and first_known).int
+    hom_matches += countSetBits(shared_homs).int
   result.het_ab = min(uint16.high.int32, het_ab).uint16
   for idx in 0 ..< first.x.hom_ref.len:
     result.x_ibs0 += countSetBits(
@@ -151,4 +160,8 @@ proc score_pair*(first, second: pair_sample): pair_score =
       (first.x.hom_alt.words[idx] and second.x.hom_alt.words[idx]) or
       (first.x.het.words[idx] and second.x.het.words[idx]) or
       (first.x.hom_ref.words[idx] and second.x.hom_ref.words[idx])).uint16
-  result.concordance = adjusted_concordance(first, second, result)
+  let base = hom_matches.float32 / max(1, min(first_ref_sites, second_ref_sites)).float32
+  let hom_alt = clamp_01(result.raw_hom_alt_concordance)
+  let pm = (first.p_middling_ab + second.p_middling_ab) / 2'f32
+  let low_hom_alt_penalty = max(0'f32, 0.70'f32 - hom_alt + 2'f32 * pm)
+  result.concordance = stretch_concordance(clamp_01(base - low_hom_alt_penalty))

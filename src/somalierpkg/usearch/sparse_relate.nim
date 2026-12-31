@@ -14,14 +14,18 @@ static:
 
 const
   q4_projection_version = "splitmix64-rademacher-v1"
+  q4_two_hop_anchor_rel = 0.20'f64
 
 type
   q4_rescue_window = object
     start, stop: int
+    first_word, last_word: int
+    low_mask, high_mask: uint64
 
   q4_load_result = object
     final: relation_matrices
     charr_stats: seq[CharrStats]
+    robust_model: RobustModel
     candidates: seq[uint64]
     direct_count: int
     rescued_count: int
@@ -29,23 +33,55 @@ type
     one_sided_direct_count: int
     saturated_count: int
 
+  q4_name_buf = object
+    len: uint8
+    data: array[255, char]
+
+  q4_err_buf = object
+    len: uint16
+    data: array[512, char]
+
+  q4_sample_load_job = object
+    ordered_paths: ptr UncheckedArray[cstring]
+    flips: ptr UncheckedArray[bool]
+    x_flips: ptr UncheckedArray[bool]
+    pop_afs: ptr UncheckedArray[float32]
+    autosomal_arena: ptr UncheckedArray[uint64]
+    x_arena: ptr UncheckedArray[uint64]
+    samples: ptr UncheckedArray[q4_name_buf]
+    stats: ptr UncheckedArray[Stat4]
+    charr_stats: ptr UncheckedArray[CharrStats]
+    gt_counts: array[5, ptr UncheckedArray[uint16]]
+    errors: ptr UncheckedArray[q4_err_buf]
+    next_sample: Atomic[int]
+    sample_count: int
+    n_autosomal: int
+    n_x: int
+    n_y: int
+    autosomal_words: int
+    x_words: int
+    min_ab: float64
+    min_depth: int
+    charr_hom_rate: float64
+    charr_hom_alpha: float64
+
   q4_query_job = object
     index: ptr Q4Index
     directed: ptr UncheckedArray[uint32]
+    directed_cos: ptr UncheckedArray[float32]
     counts: ptr UncheckedArray[int]
     next_sample: Atomic[int]
     sample_count: int
     wanted: int
 
-when compileOption("threads"):
-  proc q4_query_worker(job: ptr q4_query_job) {.thread.} =
-    while true:
-      let sample = job.next_sample.fetchAdd(1)
-      if sample >= job.sample_count: break
-      let found = job.index[].searchById(sample.uint32, job.wanted)
-      job.counts[sample] = found.len
-      for i, neighbor in found:
-        job.directed[sample * job.wanted + i] = neighbor.id
+  q4_anchor = object
+    id: uint32
+    rel: float32
+
+  q4_two_hop_score = object
+    target: int
+    shared: int
+    weight: float64
 
 proc q4_read_extracted(path: string, cnt: var counts) =
   var stream = newFileStream(path, fmRead)
@@ -58,16 +94,16 @@ proc q4_read_extracted(path: string, cnt: var counts) =
   if version != formatVersion:
     raise newException(ValueError, &"expected format version {formatVersion}, got {version} in {path}")
   discard stream.readData(name_length.addr, sizeof(name_length))
-  cnt.sample_name = newString(name_length.int)
+  cnt.sample_name.setLen(name_length.int)
   if name_length > 0:
     discard stream.readData(cnt.sample_name[0].addr, name_length.int)
   var autosomal_count, x_count, y_count: uint16
   discard stream.readData(autosomal_count.addr, sizeof(autosomal_count))
   discard stream.readData(x_count.addr, sizeof(x_count))
   discard stream.readData(y_count.addr, sizeof(y_count))
-  cnt.sites = newSeq[allele_count](autosomal_count.int)
-  cnt.x_sites = newSeq[allele_count](x_count.int)
-  cnt.y_sites = newSeq[allele_count](y_count.int)
+  cnt.sites.setLen(autosomal_count.int)
+  cnt.x_sites.setLen(x_count.int)
+  cnt.y_sites.setLen(y_count.int)
   for values in [addr cnt.sites, addr cnt.x_sites, addr cnt.y_sites]:
     if values[].len > 0:
       let wanted = values[].len * sizeof(allele_count)
@@ -102,53 +138,200 @@ proc q4_x_call(c: allele_count, min_ab: float64,
   let balance = if depth == 0: -1.0 else: c.nalt.float64 / depth.float64
   balance.q4_alts(min_ab)
 
-proc set_arena_bit(arena: var seq[uint64], sample, words, genotype,
-    site: int) {.inline.} =
+proc set_arena_bit_ptr(arena: ptr UncheckedArray[uint64], sample, words,
+    genotype, site: int) {.inline.} =
   let offset = sample * 3 * words + genotype * words + (site shr 6)
   arena[offset] = arena[offset] or (1'u64 shl (site and 63))
 
-proc arena_call(final: relation_matrices, sample, site: int): int8 {.inline.} =
-  let word = site shr 6
-  let bit = 1'u64 shl (site and 63)
-  let base = sample * 3 * final.autosomal_words
-  if (final.autosomal_arena[base + word] and bit) != 0: return 0
-  if (final.autosomal_arena[base + final.autosomal_words + word] and bit) != 0: return 1
-  if (final.autosomal_arena[base + 2 * final.autosomal_words + word] and bit) != 0: return 2
-  -1
+proc q4_load_one_sample(job: ptr q4_sample_load_job, sample: int,
+    cnt: var counts) =
+  let path = $job.ordered_paths[sample]
+  q4_read_extracted(path, cnt)
+  if cnt.sites.len != job.n_autosomal or cnt.x_sites.len != job.n_x or
+      cnt.y_sites.len != job.n_y:
+    raise newException(ValueError, &"[somalier] extracted input {path} has " &
+      &"{cnt.sites.len}/{cnt.x_sites.len}/{cnt.y_sites.len} autosomal/X/Y sites; " &
+      &"expected {job.n_autosomal}/{job.n_x}/{job.n_y} from --sites")
+  let nlen = min(cnt.sample_name.len, 255)
+  job.samples[sample].len = nlen.uint8
+  if nlen > 0:
+    copyMem(addr job.samples[sample].data[0], unsafeAddr cnt.sample_name[0], nlen)
+
+  var stat: Stat4
+  var gt_local: array[5, uint16]
+  for site in 0 ..< cnt.sites.len:
+    let c = cnt.sites[site]
+    let called = q4_autosomal_call(c, job.min_ab, job.min_depth)
+    if job.flips[site] and called.genotype >= 0:
+      stat.hom_ref_adjustment += called.genotype.int32 - 1
+    stat.dp.push(int(c.nref + c.nalt))
+    if c.nref > 0 or c.nalt > 0 or c.nother > 0:
+      stat.un.push(c.nother.float64 / (c.nref + c.nalt + c.nother).float64)
+    if c.nref.float64 > job.min_depth.float64 / 2 or
+        c.nalt.float64 > job.min_depth.float64 / 2:
+      stat.ab.push(called.balance)
+    if called.balance != -1: stat.gtdp.push(int(c.nref + c.nalt))
+    if called.balance > 0.02 and called.balance < 0.98 and
+        (called.balance < 0.1 or called.balance > 0.9):
+      gt_local[4].inc
+    if called.genotype < 0:
+      gt_local[3].inc
+    else:
+      gt_local[called.genotype].inc
+      job.autosomal_arena.set_arena_bit_ptr(sample, job.autosomal_words,
+        called.genotype, site)
+  for g in 0 .. 4:
+    job.gt_counts[g][sample] = gt_local[g]
+
+  for site in 0 ..< cnt.x_sites.len:
+    let c = cnt.x_sites[site]
+    let genotype = q4_x_call(c, job.min_ab, job.min_depth)
+    if genotype < 0: continue
+    stat.x_dp.push((c.nref + c.nalt).float)
+    if job.x_flips[site]:
+      stat.x_hom_ref_adjustment += genotype.int32 - 1
+    case genotype
+    of 0: stat.x_hom_ref.inc
+    of 1: stat.x_het.inc
+    of 2: stat.x_hom_alt.inc
+    else: discard
+    job.x_arena.set_arena_bit_ptr(sample, job.x_words, genotype, site)
+
+  for c in cnt.y_sites:
+    if q4_x_call(c, job.min_ab, job.min_depth) >= 0:
+      stat.y_dp.push((c.nref + c.nalt).float)
+  job.stats[sample] = stat
+  if job.n_autosomal > 0:
+    job.charr_stats[sample] = estimate_charr(cnt.sites,
+      toOpenArray(job.pop_afs, 0, job.n_autosomal - 1),
+      job.min_depth, job.charr_hom_rate, job.charr_hom_alpha)
+
+when compileOption("threads"):
+  proc q4_sample_load_worker(job: ptr q4_sample_load_job) {.thread.} =
+    var cnt: counts
+    while true:
+      let sample = job.next_sample.fetchAdd(1)
+      if sample >= job.sample_count: break
+      try:
+        q4_load_one_sample(job, sample, cnt)
+      except CatchableError as e:
+        let elen = min(e.msg.len, 512)
+        job.errors[sample].len = elen.uint16
+        if elen > 0:
+          copyMem(addr job.errors[sample].data[0], unsafeAddr e.msg[0], elen)
+
+  proc q4_query_worker(job: ptr q4_query_job) {.thread.} =
+    while true:
+      let sample = job.next_sample.fetchAdd(1)
+      if sample >= job.sample_count: break
+      let found = job.index[].searchById(sample.uint32, job.wanted)
+      job.counts[sample] = found.len
+      let row_offset = sample * job.wanted
+      for i, neighbor in found:
+        job.directed[row_offset + i] = neighbor.id
+        job.directed_cos[row_offset + i] = 1.0'f32 - neighbor.distance
+
+proc q4_build_std_lut(frequencies: openArray[float32]): seq[array[3, float32]] =
+  ## Precompute standardized dosage values for genotypes 0, 1, 2 at each site.
+  result = newSeq[array[3, float32]](frequencies.len)
+  for site, p in frequencies:
+    let inv_sd = 1.0'f32 / sqrt(max(2.0'f32 * p * (1.0'f32 - p), 2e-4'f32))
+    let mean = 2.0'f32 * p
+    result[site][0] = (0.0'f32 - mean) * inv_sd
+    result[site][1] = (1.0'f32 - mean) * inv_sd
+    result[site][2] = (2.0'f32 - mean) * inv_sd
+
+proc q4_fill_standardized_row(arena: ptr UncheckedArray[uint64], stride, sample,
+    site_count: int, std_lut: openArray[array[3, float32]],
+    dst: ptr UncheckedArray[float32]): tuple[sum_x2: float64, n_called: int] {.inline.} =
+  ## Fill one standardized genotype row directly from the bitset arena while
+  ## accumulating squared norm and called-site count for inbreeding estimation.
+  let base = sample * 3 * stride
+  var sum_x2 = 0.0'f64
+  var called = 0
+  for w in 0 ..< stride:
+    let
+      w0 = arena[base + w]
+      w1 = arena[base + stride + w]
+      w2 = arena[base + 2 * stride + w]
+      site_base = w shl 6
+    var m0 = w0
+    while m0 != 0'u64:
+      let bit = countTrailingZeroBits(m0)
+      let site = site_base + bit
+      let v = std_lut[site][0]
+      dst[site] = v
+      sum_x2 += v.float64 * v.float64
+      called.inc
+      m0 = m0 and (m0 - 1'u64)
+    var m1 = w1
+    while m1 != 0'u64:
+      let bit = countTrailingZeroBits(m1)
+      let site = site_base + bit
+      let v = std_lut[site][1]
+      dst[site] = v
+      sum_x2 += v.float64 * v.float64
+      called.inc
+      m1 = m1 and (m1 - 1'u64)
+    var m2 = w2
+    while m2 != 0'u64:
+      let bit = countTrailingZeroBits(m2)
+      let site = site_base + bit
+      let v = std_lut[site][2]
+      dst[site] = v
+      sum_x2 += v.float64 * v.float64
+      called.inc
+      m2 = m2 and (m2 - 1'u64)
+  (sum_x2, called)
 
 proc q4_projection_matrix(site_count: int): Tensor[float32] =
   result = newTensorUninit[float32](site_count, projection_dimensions)
+  let dst = result.toUnsafeView
   var state = projection_seed
-  for site in 0 ..< site_count:
-    for coordinate in 0 ..< projection_dimensions:
-      result[site, coordinate] =
-        if (next_split_mix64(state) and 1'u64) == 0: -1'f32 else: 1'f32
+  let total = site_count * projection_dimensions
+  for idx in 0 ..< total:
+    dst[idx] = if (next_split_mix64(state) and 1'u64) == 0: -1'f32 else: 1'f32
 
 proc q4_standardized_batch(final: relation_matrices,
-    frequencies: openArray[float32], first, stop: int): Tensor[float32] =
-  result = newTensor[float32](stop - first, frequencies.len)
-  for sample in first ..< stop:
-    for site, p in frequencies:
-      let genotype = final.arena_call(sample, site)
-      if genotype >= 0:
-        let variance = max(2'f32 * p * (1'f32 - p), 1e-6'f32)
-        result[sample - first, site] =
-          (genotype.float32 - 2'f32 * p) / sqrt(variance)
+    std_lut: openArray[array[3, float32]], first, stop: int,
+    sum_x2_out: var seq[float64], n_called_out: var seq[int]): Tensor[float32] =
+  let site_count = std_lut.len
+  let batch_len = stop - first
+  result = zeros[float32](batch_len, site_count)
+  sum_x2_out.setLen(batch_len)
+  n_called_out.setLen(batch_len)
+  if site_count == 0 or batch_len == 0: return
+  let arena = cast[ptr UncheckedArray[uint64]](unsafeAddr final.autosomal_arena[0])
+  let stride = final.autosomal_words
+  let dst_base = result.toUnsafeView
+  for local in 0 ..< batch_len:
+    let row_ptr = cast[ptr UncheckedArray[float32]](addr dst_base[local * site_count])
+    let stats = q4_fill_standardized_row(arena, stride, first + local,
+      site_count, std_lut, row_ptr)
+    sum_x2_out[local] = stats.sum_x2
+    n_called_out[local] = stats.n_called
 
-proc q4_quantize(projected: Tensor[float32], sample: int): Q4Record =
+proc q4_try_quantize_row(row: ptr UncheckedArray[float32],
+    record: var Q4Record): bool {.inline.} =
   var norm2 = 0'f64
   for coordinate in 0 ..< projection_dimensions:
-    let value = projected[sample, coordinate].float64
+    let value = row[coordinate].float64
     norm2 += value * value
   if norm2 == 0:
-    raise newException(ValueError, "Q4 projection has zero norm")
+    return false
   let normalization = sqrt(projection_dimensions.float64 / norm2)
   var values: array[projection_dimensions, int8]
+  var any_nonzero = false
   for coordinate in 0 ..< projection_dimensions:
-    let normalized = projected[sample, coordinate].float64 * normalization
+    let normalized = row[coordinate].float64 * normalization
     let clipped = clamp(normalized, -quantization_clip, quantization_clip)
-    values[coordinate] = round(clipped * quantization_scale).int8
-  packQ4(values)
+    let qv = round(clipped * quantization_scale).int8
+    values[coordinate] = qv
+    if qv != 0'i8: any_nonzero = true
+  if not any_nonzero:
+    return false
+  record = packQ4(values)
+  true
 
 proc q4_rescue_windows(sites: openArray[Site]): seq[q4_rescue_window] =
   var chrom_start = 0
@@ -166,34 +349,34 @@ proc q4_rescue_windows(sites: openArray[Site]): seq[q4_rescue_window] =
           max_gap = max(max_gap, sites[i].position - sites[i - 1].position)
         let span = sites[stop - 1].position - sites[start].position
         if span <= rescue_max_span and max_gap <= rescue_max_gap:
-          result.add(q4_rescue_window(start: start, stop: stop))
+          let
+            first_word = start shr 6
+            last_word = (stop - 1) shr 6
+            low_bits = start and 63
+            high_bits = ((stop - 1) and 63) + 1
+            low_mask = if low_bits == 0: high(uint64) else: not ((1'u64 shl low_bits) - 1)
+            high_mask = if high_bits == 64: high(uint64) else: (1'u64 shl high_bits) - 1
+          result.add(q4_rescue_window(
+            start: start, stop: stop,
+            first_word: first_word, last_word: last_word,
+            low_mask: low_mask, high_mask: high_mask))
         start += rescue_width
     chrom_start = chrom_stop
 
-proc q4_passes_rescue(final: relation_matrices, first, second: int,
-    windows: openArray[q4_rescue_window]): bool =
+proc q4_passes_rescue(arena: ptr UncheckedArray[uint64], stride, first,
+    second: int, windows: openArray[q4_rescue_window]): bool =
   # Windows are scored 64 sites at a time with popcounts over the genotype
-  # arena's three bitsets, instead of testing each site separately. A window
-  # starts and stops at an arbitrary site, so the first and last block are
-  # masked to the window bounds; bits past the last panel site are never set.
-  #
-  # `opposite` only grows as the window is scanned, and the window is already
-  # rejected once it passes `rescue_max_ibs0`, so the scan stops as soon as
-  # that is certain. Unrelated pairs carry IBS0 at about a fifth of their
-  # jointly called sites, so nearly every window is settled in its first block.
+  # arena's three bitsets using precomputed word bounds and masks, avoiding any
+  # arena copy.
   let
-    stride = final.autosomal_words
-    arena = final.autosomal_arena
     aRef = first * 3 * stride
     bRef = second * 3 * stride
   for window in windows:
     let
-      firstWord = window.start shr 6
-      lastWord = (window.stop - 1) shr 6
-      lowBits = window.start and 63
-      highBits = ((window.stop - 1) and 63) + 1
-      lowMask = if lowBits == 0: high(uint64) else: not ((1'u64 shl lowBits) - 1)
-      highMask = if highBits == 64: high(uint64) else: (1'u64 shl highBits) - 1
+      firstWord = window.first_word
+      lastWord = window.last_word
+      lowMask = window.low_mask
+      highMask = window.high_mask
     var joint, first_hom, second_hom, matching_hom, opposite: int
     var over_ibs0 = false
     for w in firstWord .. lastWord:
@@ -217,7 +400,6 @@ proc q4_passes_rescue(final: relation_matrices, first, second: int,
       first_hom += countSetBits((a0 or a2) and calledB)
       second_hom += countSetBits((b0 or b2) and calledA)
       matching_hom += countSetBits((a0 and b0) or (a2 and b2))
-    # a window that never went over the IBS0 limit has complete counts
     if not over_ibs0 and joint >= rescue_min_joint and
         first_hom >= rescue_min_hom and second_hom >= rescue_min_hom and
         matching_hom >= rescue_min_match:
@@ -257,75 +439,91 @@ proc q4_load_and_index(paths: seq[string], sites_path: string,
   for genotype in 0 ..< result.final.gt_counts.len:
     result.final.gt_counts[genotype] = newSeq[uint16](sample_count)
 
-  var cnt: counts
-  var seen = initHashSet[string]()
-  for sample, path in ordered_paths:
-    q4_read_extracted(path, cnt)
-    if cnt.sites.len != panel.sites.len or cnt.x_sites.len != x_flips.len or
-        cnt.y_sites.len != expected_y_sites:
-      raise newException(ValueError, &"[somalier] extracted input {path} has " &
-        &"{cnt.sites.len}/{cnt.x_sites.len}/{cnt.y_sites.len} autosomal/X/Y sites; " &
-        &"expected {panel.sites.len}/{x_flips.len}/{expected_y_sites} from --sites")
-    if cnt.sample_name in seen:
-      raise newException(ValueError, "duplicate sample name: " & cnt.sample_name)
-    seen.incl(cnt.sample_name)
-    result.final.samples[sample] = cnt.sample_name
-    if sample == 0:
-      result.final.autosomal_words = (cnt.sites.len + 63) div 64
-      result.final.x_words = (cnt.x_sites.len + 63) div 64
-      result.final.autosomal_arena = newSeq[uint64](sample_count * 3 *
-        result.final.autosomal_words)
-      result.final.x_arena = newSeq[uint64](sample_count * 3 *
-        result.final.x_words)
+  result.final.autosomal_words = (panel.sites.len + 63) div 64
+  result.final.x_words = (x_flips.len + 63) div 64
+  result.final.autosomal_arena = newSeq[uint64](sample_count * 3 *
+    result.final.autosomal_words)
+  result.final.x_arena = newSeq[uint64](sample_count * 3 *
+    result.final.x_words)
 
-    var stat: Stat4
-    for site, c in cnt.sites:
-      let called = q4_autosomal_call(c, min_ab, min_depth)
-      if flips[site] and called.genotype >= 0:
-        stat.hom_ref_adjustment += called.genotype.int32 - 1
-      stat.dp.push(int(c.nref + c.nalt))
-      if c.nref > 0 or c.nalt > 0 or c.nother > 0:
-        stat.un.push(c.nother.float64 / (c.nref + c.nalt + c.nother).float64)
-      if c.nref.float64 > min_depth.float64 / 2 or
-          c.nalt.float64 > min_depth.float64 / 2:
-        stat.ab.push(called.balance)
-      if called.balance != -1: stat.gtdp.push(int(c.nref + c.nalt))
-      if called.balance > 0.02 and called.balance < 0.98 and
-          (called.balance < 0.1 or called.balance > 0.9):
-        result.final.gt_counts[4][sample].inc
-      if called.genotype < 0:
-        result.final.gt_counts[3][sample].inc
-      else:
-        result.final.gt_counts[called.genotype][sample].inc
-        result.final.autosomal_arena.set_arena_bit(sample,
-          result.final.autosomal_words, called.genotype, site)
+  let load_workers = min(threads, max(1, sample_count))
+  var path_cstrs = newSeq[cstring](sample_count)
+  for i in 0 ..< sample_count:
+    path_cstrs[i] = ordered_paths[i].cstring
+  var name_bufs = newSeq[q4_name_buf](sample_count)
+  var load_errors = newSeq[q4_err_buf](sample_count)
+  var load_job = q4_sample_load_job(
+    ordered_paths: if sample_count > 0: cast[ptr UncheckedArray[cstring]](addr path_cstrs[0]) else: nil,
+    flips: if flips.len > 0: cast[ptr UncheckedArray[bool]](addr flips[0]) else: nil,
+    x_flips: if x_flips.len > 0: cast[ptr UncheckedArray[bool]](addr x_flips[0]) else: nil,
+    pop_afs: if panel.pop_afs.len > 0: cast[ptr UncheckedArray[float32]](unsafeAddr panel.pop_afs[0]) else: nil,
+    autosomal_arena: if result.final.autosomal_arena.len > 0: cast[ptr UncheckedArray[uint64]](addr result.final.autosomal_arena[0]) else: nil,
+    x_arena: if result.final.x_arena.len > 0: cast[ptr UncheckedArray[uint64]](addr result.final.x_arena[0]) else: nil,
+    samples: if sample_count > 0: cast[ptr UncheckedArray[q4_name_buf]](addr name_bufs[0]) else: nil,
+    stats: if sample_count > 0: cast[ptr UncheckedArray[Stat4]](addr result.final.stats[0]) else: nil,
+    charr_stats: if sample_count > 0: cast[ptr UncheckedArray[CharrStats]](addr result.charr_stats[0]) else: nil,
+    errors: if sample_count > 0: cast[ptr UncheckedArray[q4_err_buf]](addr load_errors[0]) else: nil,
+    sample_count: sample_count,
+    n_autosomal: panel.sites.len,
+    n_x: x_flips.len,
+    n_y: expected_y_sites,
+    autosomal_words: result.final.autosomal_words,
+    x_words: result.final.x_words,
+    min_ab: min_ab,
+    min_depth: min_depth,
+    charr_hom_rate: charr_hom_rate,
+    charr_hom_alpha: charr_hom_alpha)
+  for g in 0 .. 4:
+    if sample_count > 0:
+      load_job.gt_counts[g] = cast[ptr UncheckedArray[uint16]](addr result.final.gt_counts[g][0])
+  load_job.next_sample.store(0)
 
-    for site, c in cnt.x_sites:
-      let genotype = q4_x_call(c, min_ab, min_depth)
-      if genotype < 0: continue
-      stat.x_dp.push((c.nref + c.nalt).float)
-      if x_flips[site]:
-        stat.x_hom_ref_adjustment += genotype.int32 - 1
-      case genotype
-      of 0:
-        stat.x_hom_ref.inc
-      of 1:
-        stat.x_het.inc
-      of 2:
-        stat.x_hom_alt.inc
-      else: discard
-      result.final.x_arena.set_arena_bit(sample, result.final.x_words,
-        genotype, site)
-    for c in cnt.y_sites:
-      if q4_x_call(c, min_ab, min_depth) >= 0:
-        stat.y_dp.push((c.nref + c.nalt).float)
-    result.final.stats[sample] = stat
-    result.charr_stats[sample] = estimate_charr(cnt.sites, panel.pop_afs,
-      min_depth, charr_hom_rate, charr_hom_alpha)
-  stderr.write_line &"[somalier] Q4 read and called {sample_count} samples in {epochTime() - load_started:.2f}s"
+  when compileOption("threads"):
+    if load_workers > 1:
+      var workers = newSeq[Thread[ptr q4_sample_load_job]](load_workers)
+      for worker in workers.mitems:
+        createThread(worker, q4_sample_load_worker, addr load_job)
+      joinThreads(workers)
+    else:
+      var cnt: counts
+      for sample in 0 ..< sample_count:
+        q4_load_one_sample(addr load_job, sample, cnt)
+  else:
+    var cnt: counts
+    for sample in 0 ..< sample_count:
+      q4_load_one_sample(addr load_job, sample, cnt)
+
+  for sample in 0 ..< sample_count:
+    if load_errors[sample].len > 0'u16:
+      var msg = newString(load_errors[sample].len.int)
+      copyMem(addr msg[0], addr load_errors[sample].data[0], msg.len)
+      raise newException(ValueError, msg)
+    let nlen = name_bufs[sample].len.int
+    var sname = newString(nlen)
+    if nlen > 0:
+      copyMem(addr sname[0], addr name_bufs[sample].data[0], nlen)
+    result.final.samples[sample] = sname
+
+  var seen = initHashSet[string](sample_count)
+  for sample_name in result.final.samples:
+    if sample_name in seen:
+      raise newException(ValueError, "duplicate sample name: " & sample_name)
+    seen.incl(sample_name)
+  stderr.write_line &"[somalier] Q4 read and called {sample_count} samples in {epochTime() - load_started:.2f}s ({load_workers} thread(s))"
 
   let projection_started = epochTime()
+  var autosomal_views = newSeq[robust_genotype_view](sample_count)
+  for i in 0 ..< sample_count:
+    autosomal_views[i] = result.final.make_robust_view(i)
+  result.robust_model = fit_robust_model(autosomal_views, result.final.samples,
+    panel.pop_afs, adaptive_af, ancestry_pcs)
+  let n_ancestry_pcs = result.robust_model.n_pcs
+  if result.robust_model.used_adaptive_af or n_ancestry_pcs > 0:
+    stderr.write_line &"[somalier] Q4 adaptive_af={result.robust_model.used_adaptive_af} unrelated_subset={result.robust_model.unrelated_count} ancestry_pcs={n_ancestry_pcs}"
+
+  let std_lut = q4_build_std_lut(result.robust_model.site_p)
   var projection = q4_projection_matrix(panel.sites.len)
+
   let requested_query_threads = min(threads, max(1, sample_count))
   var index = createQ4Index(sample_count, connectivity = hnsw_connectivity,
     expansionAdd = hnsw_ef_construction, expansionSearch = hnsw_ef_search,
@@ -337,77 +535,160 @@ proc q4_load_and_index(paths: seq[string], sites_path: string,
   if search_slots < 1:
     raise newException(ValueError, "USearch index has no query slots")
   let query_workers = min(requested_query_threads, search_slots)
+
+  var inbred_scale = newSeq[float32](sample_count)
+  for i in 0 ..< sample_count: inbred_scale[i] = 1.0'f32
+  var index_to_sample = newSeqOfCap[int](sample_count)
+  var batch_sum_x2: seq[float64]
+  var batch_n_called: seq[int]
+  let arena_ptr_proj = if result.final.autosomal_arena.len > 0:
+      cast[ptr UncheckedArray[uint64]](unsafeAddr result.final.autosomal_arena[0])
+    else:
+      nil
+  let stride_proj = result.final.autosomal_words
+  let site_count_proj = result.robust_model.site_count
   var first = 0
   while first < sample_count:
     let stop = min(sample_count, first + batch_size)
-    var values = q4_standardized_batch(result.final, panel.pop_afs, first, stop)
+    let batch_len = stop - first
+    var values = q4_standardized_batch(result.final, std_lut, first, stop,
+      batch_sum_x2, batch_n_called)
+    if n_ancestry_pcs > 0 and arena_ptr_proj != nil:
+      # Subtract the shared ridge-LS ancestry component on called sites only
+      # and compute exact residual norm2 for inbreeding scaling.
+      let val_ptr = values.toUnsafeView
+      for local in 0 ..< batch_len:
+        let sample_idx = first + local
+        let u_off = sample_idx * n_ancestry_pcs
+        let val_row = local * site_count_proj
+        let base = sample_idx * 3 * stride_proj
+        var res_sum_x2 = 0.0'f64
+        for w in 0 ..< stride_proj:
+          let
+            called = arena_ptr_proj[base + w] or arena_ptr_proj[base + stride_proj + w] or
+              arena_ptr_proj[base + 2 * stride_proj + w]
+            site_base = w shl 6
+            rem = site_count_proj - site_base
+            valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+          var m = called and valid_mask
+          while m != 0'u64:
+            let bit = countTrailingZeroBits(m)
+            let s = site_base + bit
+            let v_off = s * n_ancestry_pcs
+            var adj = 0.0'f64
+            for r in 0 ..< n_ancestry_pcs:
+              adj += result.robust_model.u_scores[u_off + r].float64 *
+                result.robust_model.site_v[v_off + r].float64
+            let rv = val_ptr[val_row + s].float64 - adj
+            val_ptr[val_row + s] = rv.float32
+            res_sum_x2 += rv * rv
+            m = m and (m - 1'u64)
+        batch_sum_x2[local] = res_sum_x2
     var projected = values * projection
     values = Tensor[float32]()
+
+    if inbreeding_adjust:
+      for local in 0 ..< batch_len:
+        let called = max(1, batch_n_called[local])
+        let sigma2 = batch_sum_x2[local] / called.float64
+        inbred_scale[first + local] = sqrt(clamp(sigma2, 1.0, 2.0)).float32
+
+    let proj_ptr = projected.toUnsafeView
     for sample in first ..< stop:
-      try:
-        doAssert index.add(q4_quantize(projected, sample - first)) == sample.uint32,
-          "Q4 index ID does not match sample '" & result.final.samples[sample] & "'"
-      except ValueError as error:
-        error.msg &= " for sample '" & result.final.samples[sample] & "'"
-        raise
+      let local = sample - first
+      let row_ptr = cast[ptr UncheckedArray[float32]](addr proj_ptr[local * projection_dimensions])
+      var record: Q4Record
+      if batch_n_called[local] == 0 or not q4_try_quantize_row(row_ptr, record):
+        stderr.write_line &"[somalier] WARNING: sample '{result.final.samples[sample]}' has no usable Q4 projection (called={batch_n_called[local]}); excluding from HNSW index and keeping in outputs"
+        continue
+      doAssert index.add(record) == index_to_sample.len.uint32,
+        "Q4 index ID does not match sample '" & result.final.samples[sample] & "'"
+      index_to_sample.add(sample)
     projected = Tensor[float32]()
     first = stop
   projection = Tensor[float32]()
-  stderr.write_line &"[somalier] Q4 projected and indexed in {epochTime() - projection_started:.2f}s (batch={batch_size})"
+  let indexed_count = index_to_sample.len
+  stderr.write_line &"[somalier] Q4 projected and indexed {indexed_count}/{sample_count} samples in {epochTime() - projection_started:.2f}s (batch={batch_size})"
 
-  if sample_count < 2: return
-  let query_started = epochTime()
-  let wanted = min(neighbor_count, sample_count - 1)
-  var directed = newSeq[uint32](sample_count * wanted)
-  var counts = newSeq[int](sample_count)
-  when compileOption("threads"):
-    var job = q4_query_job(
-      index: addr index,
-      directed: cast[ptr UncheckedArray[uint32]](addr directed[0]),
-      counts: cast[ptr UncheckedArray[int]](addr counts[0]),
-      sample_count: sample_count,
-      wanted: wanted)
-    job.next_sample.store(0)
-    var workers = newSeq[Thread[ptr q4_query_job]](query_workers)
-    for worker in workers.mitems:
-      createThread(worker, q4_query_worker, addr job)
-    joinThreads(workers)
-  else:
-    for sample in 0 ..< sample_count:
-      let found = index.searchById(sample.uint32, wanted)
-      counts[sample] = found.len
-      for i, neighbor in found:
-        directed[sample * wanted + i] = neighbor.id
-
-  let windows = q4_rescue_windows(panel.sites)
   var candidate_output: File
   if candidate_output_path.len > 0:
     if not open(candidate_output, candidate_output_path, fmWrite):
       raise newException(IOError, "could not open Q4 candidate output: " &
         candidate_output_path)
     candidate_output.write_line "sample_a\tsample_b\tq4_cosine\tadmission"
-  for first in 0 ..< sample_count:
-    # A full top-K list whose last neighbor still clears the one-sided floor may
-    # have dropped equally strong neighbors (e.g. many copies of one control
-    # sample). Count these so saturation is visible in the log.
-    if wanted < sample_count - 1 and counts[first] == wanted and
-        index.cosineById(first.uint32,
-        directed[first * wanted + wanted - 1]) >= one_sided_cosine_floor:
-      result.saturated_count.inc
-    for i in 0 ..< counts[first]:
-      let second = directed[first * wanted + i].int
-      let reciprocal = q4_contains(directed, second * wanted, counts[second],
-        first.uint32)
+
+  if indexed_count < 2:
+    if candidate_output_path.len > 0:
+      candidate_output.close()
+      stderr.write_line "[somalier] wrote Q4 candidate manifest to: " &
+        candidate_output_path
+    return
+  let query_started = epochTime()
+  let wanted = min(neighbor_count, indexed_count - 1)
+  var directed = newSeq[uint32](indexed_count * wanted)
+  var directed_cos = newSeq[float32](indexed_count * wanted)
+  var counts = newSeq[int](indexed_count)
+  when compileOption("threads"):
+    var job = q4_query_job(
+      index: addr index,
+      directed: cast[ptr UncheckedArray[uint32]](addr directed[0]),
+      directed_cos: cast[ptr UncheckedArray[float32]](addr directed_cos[0]),
+      counts: cast[ptr UncheckedArray[int]](addr counts[0]),
+      sample_count: indexed_count,
+      wanted: wanted)
+    job.next_sample.store(0)
+    var workers = newSeq[Thread[ptr q4_query_job]](min(query_workers, indexed_count))
+    for worker in workers.mitems:
+      createThread(worker, q4_query_worker, addr job)
+    joinThreads(workers)
+  else:
+    for idx in 0 ..< indexed_count:
+      let found = index.searchById(idx.uint32, wanted)
+      counts[idx] = found.len
+      let row_offset = idx * wanted
+      for i, neighbor in found:
+        directed[row_offset + i] = neighbor.id
+        directed_cos[row_offset + i] = 1.0'f32 - neighbor.distance
+
+  let windows = q4_rescue_windows(panel.sites)
+  let arena_ptr = if result.final.autosomal_arena.len > 0:
+      cast[ptr UncheckedArray[uint64]](unsafeAddr result.final.autosomal_arena[0])
+    else:
+      nil
+  let arena_stride = result.final.autosomal_words
+  for idx_first in 0 ..< indexed_count:
+    let first = index_to_sample[idx_first]
+    let row_offset = idx_first * wanted
+    # A full top-K list whose neighbors all clear the one-sided floor may have
+    # dropped equally strong neighbors (e.g. many copies of one control sample).
+    # Check every returned neighbor because per-sample inbreeding scaling does
+    # not preserve HNSW's raw-cosine ordering.
+    if wanted < indexed_count - 1 and counts[idx_first] == wanted:
+      var all_clear = true
+      for i in 0 ..< wanted:
+        let nid = index_to_sample[directed[row_offset + i].int]
+        if directed_cos[row_offset + i] * inbred_scale[first] * inbred_scale[nid] <
+            one_sided_cosine_floor:
+          all_clear = false
+          break
+      if all_clear:
+        result.saturated_count.inc
+    for i in 0 ..< counts[idx_first]:
+      let idx_second = directed[row_offset + i].int
+      let reciprocal = q4_contains(directed, idx_second * wanted,
+        counts[idx_second], idx_first.uint32)
       # Each edge is visited once: a mutual edge from its lower index, a
       # one-sided edge from the only sample that retrieved it.
-      if reciprocal and second < first: continue
+      if reciprocal and idx_second < idx_first: continue
+      let second = index_to_sample[idx_second]
       let low = min(first, second)
       let high = max(first, second)
       if reciprocal: result.reciprocal_count.inc
-      let cosine = index.cosineById(low.uint32, high.uint32)
+      let cosine = directed_cos[row_offset + i]
+      let eff_cosine = cosine * inbred_scale[low] * inbred_scale[high]
       let one_sided = require_reciprocal and not reciprocal
-      if cosine >= direct_cosine_floor and
-          (not one_sided or cosine >= one_sided_cosine_floor):
+      if eff_cosine >= direct_cosine_floor and
+          (not one_sided or eff_cosine >= one_sided_cosine_floor):
         # Reciprocity is a specificity control for weak pairs only. A strong
         # pair must not be lost because the other sample's top-K list is
         # crowded by ties or a large cluster, so direct pairs are admitted
@@ -420,8 +701,8 @@ proc q4_load_and_index(paths: seq[string], sites_path: string,
           candidate_output.write_line &"{result.final.samples[low]}\t{result.final.samples[high]}\t{cosine:.7f}\t{reason}"
       elif require_reciprocal and not reciprocal:
         continue
-      elif cosine >= rescue_cosine_floor and
-          q4_passes_rescue(result.final, low, high, windows):
+      elif eff_cosine >= rescue_cosine_floor and arena_ptr != nil and
+          q4_passes_rescue(arena_ptr, arena_stride, low, high, windows):
         result.rescued_count.inc
         result.candidates.add(pack_pair(low, high))
         if candidate_output_path.len > 0:
@@ -453,6 +734,65 @@ proc add_forced_pairs(candidates: var seq[uint64], groups: openArray[pair],
         candidates[write_at] = candidates[read_at]
         write_at.inc
     candidates.setLen(write_at)
+
+proc q4_add_anchor(anchors: var seq[seq[q4_anchor]], src, dst: int,
+    rel_val: float32) {.inline.} =
+  var list = addr anchors[src]
+  if list[].len < two_hop_anchors:
+    list[].add(q4_anchor(id: dst.uint32, rel: rel_val))
+    return
+  var min_idx = 0
+  for i in 1 ..< list[].len:
+    if list[][i].rel < list[][min_idx].rel:
+      min_idx = i
+  if rel_val > list[][min_idx].rel:
+    list[][min_idx] = q4_anchor(id: dst.uint32, rel: rel_val)
+
+proc q4_generate_two_hop_candidates(sample_count: int,
+    anchors: seq[seq[q4_anchor]], scored_pairs: openArray[uint64]): seq[uint64] =
+  ## Bounded relatives-of-relatives rescue: inspect two-hop paths through each
+  ## sample's top `two_hop_anchors` strong exact relatives (rel > 0.20) and
+  ## propose at most `two_hop_targets` unseen targets per sample.
+  ## `scored_pairs` must be sorted ascending.
+  if two_hop_anchors <= 0 or two_hop_targets <= 0: return @[]
+  var scores_tbl = initTable[int, tuple[shared: int, weight: float64]]()
+  var ranked: seq[q4_two_hop_score]
+  for a in 0 ..< sample_count:
+    if anchors[a].len == 0: continue
+    scores_tbl.clear()
+    for ab in anchors[a]:
+      let b = ab.id.int
+      let w_ab = ab.rel.float64
+      for bc in anchors[b]:
+        let c = bc.id.int
+        if c == a: continue
+        let key = pack_pair(min(a, c), max(a, c))
+        if scored_pairs.binarySearch(key) >= 0: continue
+        var entry = scores_tbl.getOrDefault(c, (0, 0.0))
+        entry.shared.inc
+        entry.weight += w_ab * bc.rel.float64
+        scores_tbl[c] = entry
+    if scores_tbl.len == 0: continue
+    ranked.setLen(0)
+    for target, entry in scores_tbl:
+      ranked.add(q4_two_hop_score(target: target, shared: entry.shared,
+        weight: entry.weight))
+    ranked.sort(proc(x, y: q4_two_hop_score): int =
+      result = cmp(y.shared, x.shared)
+      if result == 0: result = cmp(y.weight, x.weight)
+      if result == 0: result = cmp(x.target, y.target))
+    let limit = min(two_hop_targets, ranked.len)
+    for i in 0 ..< limit:
+      let c = ranked[i].target
+      result.add(pack_pair(min(a, c), max(a, c)))
+  result.sort
+  if result.len > 1:
+    var write_at = 1
+    for read_at in 1 ..< result.len:
+      if result[read_at] != result[write_at - 1]:
+        result[write_at] = result[read_at]
+        write_at.inc
+    result.setLen(write_at)
 
 proc run_q4_relate(paths: seq[string], sites_path, groups_path,
     ped_path, output_prefix: string, sample_prefix: seq[string],
@@ -513,21 +853,31 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
   var sib_pairs = newTable[string, seq[string]]()
   var rel_gt_0p2 = newTable[string, seq[string]]()
   var written_pairs = 0
-  for packed in loaded.candidates:
+
+  let use_two_hop = two_hop_anchors > 0 and two_hop_targets > 0
+  var anchors = if use_two_hop: newSeq[seq[q4_anchor]](loaded.final.samples.len) else: @[]
+
+  template process_candidate(packed: uint64, collect_anchors: bool) =
     let ids = unpack_pair(packed)
     var rel = loaded.final.relatedness(ids.first, ids.second)
     rel.sample_a = loaded.final.samples[ids.first]
     rel.sample_b = loaded.final.samples[ids.second]
-    if rel.rel > 0.125:
-      grouped.add((rel.sample_a, rel.sample_b, rel.rel))
+    let rr = rel.rel
+    if collect_anchors:
+      if rr > q4_two_hop_anchor_rel and rel.n >= 100'u16 and
+          loaded.final.gt_counts.high_quality(ids.first, check_hom_alts) and
+          loaded.final.gt_counts.high_quality(ids.second, check_hom_alts):
+        anchors.q4_add_anchor(ids.first, ids.second, rr.float32)
+        anchors.q4_add_anchor(ids.second, ids.first, rr.float32)
+    if rr > 0.125:
+      grouped.add((rel.sample_a, rel.sample_b, rr))
     var group_index = groups.binarySearch((rel.sample_a, rel.sample_b, -1.0),
       cmp_pair)
     if group_index == -1:
       group_index = groups.binarySearch((rel.sample_b, rel.sample_a, -1.0),
         cmp_pair)
     let expected = if group_index == -1: -1.0 else: groups[group_index].rel
-    let rr = rel.rel
-    let ibs_ratio = rel.ibs0.float / rel.ibs2.float
+    let ibs_ratio = if rel.ibs2 == 0'u16: 0.0 else: rel.ibs0.float / rel.ibs2.float
     if rr > 0.4 and rr < 0.6 and ibs_ratio < 0.005:
       parent_child_pair.mgetOrPut(rel.sample_a, @[]).add(rel.sample_b)
       parent_child_pair.mgetOrPut(rel.sample_b, @[]).add(rel.sample_a)
@@ -553,9 +903,33 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
 
     let interesting = expected != -1 or rr > 0.05
     if interesting:
+      rel.robust_rel = loaded.robust_model.robust_relatedness(
+        loaded.final.make_robust_view(ids.first),
+        loaded.final.make_robust_view(ids.second),
+        rel.n, rel.ibs0, rel.ibs2, rel.shared_hets, ids.first, ids.second)
       fh_tsv.write_line rel.tsv(expected)
       written_pairs.inc
       if write_html: rels.add(rel, max(0, expected))
+
+  for packed in loaded.candidates:
+    process_candidate(packed, use_two_hop)
+
+  var two_hop_count = 0
+  if use_two_hop:
+    let two_hop_candidates = q4_generate_two_hop_candidates(
+      loaded.final.samples.len, anchors, loaded.candidates)
+    two_hop_count = two_hop_candidates.len
+    if candidate_output_path.len > 0 and two_hop_count > 0:
+      var manifest: File
+      if not open(manifest, candidate_output_path, fmAppend):
+        raise newException(IOError, "could not append Q4 two-hop candidates to: " &
+          candidate_output_path)
+      defer: manifest.close()
+      for packed in two_hop_candidates:
+        let ids = unpack_pair(packed)
+        manifest.write_line &"{loaded.final.samples[ids.first]}\t{loaded.final.samples[ids.second]}\tNaN\ttwo_hop"
+    for packed in two_hop_candidates:
+      process_candidate(packed, false)
 
   if write_html:
     fh_html.write(%* rels)
@@ -569,7 +943,7 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
     loaded.final.gt_counts, loaded.charr_stats, looker, infer)
   fh_tsv.close()
   grouped.write(output_prefix)
-  stderr.write_line &"[somalier] Q4 candidates reciprocal={loaded.reciprocal_count} direct={loaded.direct_count} one_sided_direct={loaded.one_sided_direct_count} saturated_samples={loaded.saturated_count} rescued={loaded.rescued_count} scored={loaded.candidates.len} written={written_pairs} possible={loaded.final.samples.len.int64 * (loaded.final.samples.len - 1).int64 div 2}"
+  stderr.write_line &"[somalier] Q4 candidates reciprocal={loaded.reciprocal_count} direct={loaded.direct_count} one_sided_direct={loaded.one_sided_direct_count} saturated_samples={loaded.saturated_count} rescued={loaded.rescued_count} two_hop={two_hop_count} scored={loaded.candidates.len + two_hop_count} written={written_pairs} possible={loaded.final.samples.len.int64 * (loaded.final.samples.len - 1).int64 div 2}"
   stderr.write_line "[somalier] wrote groups to: " & output_prefix & "groups.tsv"
   stderr.write_line "[somalier] wrote samples to: " & output_prefix & "samples.tsv"
   stderr.write_line "[somalier] wrote pair-wise relatedness metrics to: " &

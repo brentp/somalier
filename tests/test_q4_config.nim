@@ -31,4 +31,9 @@ suite "Q4 compile-time defaults":
     check rescue_min_joint == 88
     check rescue_min_hom == 44
     check rescue_min_match == 22
+    check adaptive_af
+    check ancestry_pcs == 8
+    check inbreeding_adjust
+    check two_hop_anchors == 12
+    check two_hop_targets == 8
     check q4_config_summary.len > 0

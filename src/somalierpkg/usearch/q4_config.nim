@@ -46,10 +46,11 @@ const
   ## Override with `-d:somalier_q4_html_max_samples=0`.
   html_max_samples* {.intdefine: "somalier_q4_html_max_samples".} = 10_000
 
-  ## Optional path receiving every Q4-admitted pair, its packed-Q4 cosine, and
-  ## `direct` or `rescue` admission reason. The empty default disables this
-  ## diagnostic output. It may be very large and is intended for validation.
-  ## Override with `-d:somalier_q4_candidate_output=/tmp/q4-candidates.tsv`.
+  ## Optional path receiving every Q4-admitted pair, its packed-Q4 cosine
+  ## (`NaN` for `two_hop`), and admission reason (`direct`, `direct_one_sided`,
+  ## `rescue`, or `two_hop`). The empty default disables this diagnostic output.
+  ## It may be very large and is intended for validation. Override with
+  ## `-d:somalier_q4_candidate_output=/tmp/q4-candidates.tsv`.
   candidate_output_path* {.
     strdefine: "somalier_q4_candidate_output".} = ""
 
@@ -233,6 +234,38 @@ const
   rescue_min_match* =
     (rescue_width * rescue_match_permille + 999) div 1000
 
+  ## Enable empirical cohort allele frequency estimation on a mutually unrelated
+  ## subset (when at least 100 unrelated samples are found) to remove population
+  ## drift cosine inflation and top-K saturation. Override with
+  ## `-d:somalier_q4_adaptive_af=0` to force raw panel AFs.
+  adaptive_af_int* {.intdefine: "somalier_q4_adaptive_af".} = 1
+
+  ## Maximum number of significant ancestry principal components projected out
+  ## of standardized genotypes when at least 100 unrelated training samples are
+  ## available. Only components whose eigenvalue exceeds 4x the bulk mean are
+  ## removed so homogeneous cohorts are untouched. Set to 0 to disable.
+  ancestry_pcs* {.intdefine: "somalier_q4_ancestry_pcs".} = 8
+
+  ## Scale pair Q4 cosines by sqrt(clamp(sigma2_i, 1, 2) * clamp(sigma2_j, 1, 2))
+  ## before threshold gating, where sigma2_i is the per-sample residual dosage
+  ## variance (approximately 1 + F_i). This counteracts the 1/(1+F) cosine
+  ## attenuation of inbred relatives while leaving outbred samples unchanged.
+  ## Override with `-d:somalier_q4_inbreeding_adjust=0` to disable.
+  inbreeding_adjust_int* {.intdefine: "somalier_q4_inbreeding_adjust".} = 1
+
+  ## Maximum number of strong exact-scored anchors (rel > 0.20) retained per
+  ## sample for bounded two-hop rescue (relatives-of-relatives). Set to 0 to
+  ## disable two-hop rescue.
+  two_hop_anchors* {.intdefine: "somalier_q4_two_hop_anchors".} = 12
+
+  ## Maximum number of previously unseen two-hop targets submitted to exact
+  ## scoring per sample. Set to 0 to disable two-hop rescue.
+  two_hop_targets* {.intdefine: "somalier_q4_two_hop_targets".} = 8
+
+  ## Boolean forms of adaptive AF and inbreeding adjustment defines.
+  adaptive_af* = adaptive_af_int == 1
+  inbreeding_adjust* = inbreeding_adjust_int == 1
+
   ## Canonical text form of the mode, operating limits, and every
   ## method-defining compile-time value. Write this to logs. When persistent
   ## indexes are added, store the method-defining subset in metadata and
@@ -265,7 +298,12 @@ const
     ";rescue_max_ibs0=" & $rescue_max_ibs0 &
     ";rescue_joint_permille=" & $rescue_joint_permille &
     ";rescue_hom_permille=" & $rescue_hom_permille &
-    ";rescue_match_permille=" & $rescue_match_permille
+    ";rescue_match_permille=" & $rescue_match_permille &
+    ";adaptive_af=" & $adaptive_af_int &
+    ";ancestry_pcs=" & $ancestry_pcs &
+    ";inbreeding_adjust=" & $inbreeding_adjust_int &
+    ";two_hop_anchors=" & $two_hop_anchors &
+    ";two_hop_targets=" & $two_hop_targets
 
 func use_q4_prefilter*(sample_count: int): bool {.inline.} =
   ## Resolve the compiled pair-generation policy for an expanded input count.
@@ -312,3 +350,11 @@ static:
   doAssert rescue_joint_permille in 0 .. 1000 and
     rescue_hom_permille in 0 .. 1000 and rescue_match_permille in 0 .. 1000,
     "Q4 rescue support fractions must be between 0 and 1000 permille"
+  doAssert adaptive_af_int in 0 .. 1,
+    "somalier_q4_adaptive_af must be 0 or 1"
+  doAssert ancestry_pcs >= 0,
+    "somalier_q4_ancestry_pcs must be nonnegative"
+  doAssert inbreeding_adjust_int in 0 .. 1,
+    "somalier_q4_inbreeding_adjust must be 0 or 1"
+  doAssert two_hop_anchors >= 0 and two_hop_targets >= 0,
+    "Q4 two-hop rescue limits must be nonnegative"
