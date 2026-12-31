@@ -125,7 +125,9 @@ proc select_unrelated_subset*(views: openArray[robust_genotype_view],
     sample_names: openArray[string], site_count: int): seq[int] =
   ## Deterministic mutually-unrelated subset (KING-robust < 0.08) from up to
   ## `robust_unrelated_max_subsample` samples ordered by sample name.
-  ## Excludes blank / low-call-rate samples (< 50% called) and non-comparable pairs.
+  ## Excludes blank / low-call-rate samples relative to the cohort's typical
+  ## called-site count (so exome/RNA-seq cohorts covering < 50% of the sites VCF
+  ## still qualify) and non-comparable pairs.
   let n = views.len
   if n == 0 or site_count == 0: return @[]
   var order = newSeq[(string, int)](n)
@@ -133,21 +135,32 @@ proc select_unrelated_subset*(views: openArray[robust_genotype_view],
   order.sort
 
   let sub_n = min(n, robust_unrelated_max_subsample)
-  let min_called = min(100, site_count)
-  let min_joint = min(100, max(1, site_count div 2))
-  var sub = newSeqOfCap[int](sub_n)
+  let min_called = min(100, max(1, site_count div 2))
+  var sampled = newSeqOfCap[(int, int)](sub_n)
+  var valid_counts = newSeqOfCap[int](sub_n)
   if sub_n == n:
     for pair in order:
       let idx = pair[1]
       let c = count_called_sites(views[idx], site_count)
-      if c >= min_called and c * 2 >= site_count:
-        sub.add(idx)
+      sampled.add((idx, c))
+      if c >= min_called: valid_counts.add(c)
   else:
     for i in 0 ..< sub_n:
       let idx = order[(i * (n - 1)) div (sub_n - 1)][1]
       let c = count_called_sites(views[idx], site_count)
-      if c >= min_called and c * 2 >= site_count:
-        sub.add(idx)
+      sampled.add((idx, c))
+      if c >= min_called: valid_counts.add(c)
+
+  if valid_counts.len == 0: return @[]
+  valid_counts.sort
+  let ref_called = valid_counts[(valid_counts.len * 3) div 4]
+  let min_sample_called = max(min_called, ref_called div 2)
+  let min_joint = min(100, max(1, min_sample_called div 2))
+
+  var sub = newSeqOfCap[int](sampled.len)
+  for pair in sampled:
+    if pair[1] >= min_sample_called:
+      sub.add(pair[0])
 
   result = newSeqOfCap[int](sub.len)
   for candidate in sub:

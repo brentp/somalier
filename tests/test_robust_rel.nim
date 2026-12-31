@@ -219,3 +219,48 @@ suite "robust relatedness":
     for s in 0 ..< 10:
       check fit.site_p[s] == 0.0'f32
       check fit.site_2pq[s] == 0.0
+
+  test "select_unrelated_subset handles partial-panel cohorts (exome/RNA-seq < 50% coverage)":
+    # 120 samples calling only 35% of a 8000-site panel, plus 1 blank and 1 degraded (400 sites) sample.
+    let n_sites = 8000
+    let n_called = 2800
+    var cohort = newSeq[genotypes](122)
+    var views = newSeq[robust_genotype_view](122)
+    var names = newSeq[string](122)
+    var panel_afs = newSeq[float32](n_sites)
+    for s in 0 ..< n_sites: panel_afs[s] = 0.5'f32
+
+    var state = 314159'u64
+    for i in 0 ..< 120:
+      var g = newSeq[int8](n_sites)
+      for s in 0 ..< n_sites: g[s] = -1'i8
+      for s in 0 ..< n_called:
+        state = state * 6364136223846793005'u64 + 1442695040888963407'u64
+        let a = int((state shr 33) and 1'u64)
+        let b = int((state shr 34) and 1'u64)
+        g[s] = (a + b).int8
+      cohort[i] = make_genotypes(g)
+      views[i] = cohort[i].to_robust_view
+      names[i] = "EXOME_" & $i
+
+    var blank = newSeq[int8](n_sites)
+    var low_cov = newSeq[int8](n_sites)
+    for s in 0 ..< n_sites:
+      blank[s] = -1'i8
+      low_cov[s] = -1'i8
+    for s in 0 ..< 400:
+      state = state * 6364136223846793005'u64 + 1442695040888963407'u64
+      low_cov[s] = int8(int((state shr 33) and 1'u64) + int((state shr 34) and 1'u64))
+    cohort[120] = make_genotypes(blank)
+    views[120] = cohort[120].to_robust_view
+    names[120] = "BLANK"
+    cohort[121] = make_genotypes(low_cov)
+    views[121] = cohort[121].to_robust_view
+    names[121] = "LOWCOV"
+
+    let unrel = select_unrelated_subset(views, names, n_sites)
+    check unrel.len >= 100
+    check 120 notin unrel
+    check 121 notin unrel
+    let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 0)
+    check fit.used_adaptive_af

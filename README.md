@@ -182,12 +182,35 @@ specified as comma-separated groups per line e.g.:
 ```
 
 `--sites` is required for correct sample hom-ref and hom-alt counts, including X
-counts, in the TSV and HTML. Without it, counts use alphabetical A/B allele order.
-Pass the matching sites VCF (with INFO/AF for CHARR):
+counts, in the TSV and HTML, as well as `contamination_charr` and `robust_relatedness`.
+Without it, counts use alphabetical A/B allele order and `robust_relatedness` is `NaN`.
+Pass the matching sites VCF (with INFO/AF):
 
 ```sh
 somalier relate --sites sites.hg38.vcf.gz extracted/*.somalier
 ```
+
+#### `robust_relatedness`
+
+In addition to the KING-robust `relatedness` column, `pairs.tsv` includes a
+`robust_relatedness` column (also selectable as an X or Y axis in the interactive
+HTML relatedness plot). It uses the IBS0/IBS2 contrast
+`(n + IBS0 - IBS2 + shared_hets) / (2 * H0)`, where `H0` is the expected
+heterozygosity over jointly called sites estimated from panel/cohort allele
+frequencies and (for cohorts with at least 100 unrelated samples) cohort ancestry
+PCs.
+
+Compared with standard KING `relatedness`:
+- It is much less inflated by inbreeding (where excess homozygosity shrinks the
+  KING heterozygosity denominator) and by symmetric allelic dropout (e.g. low-coverage
+  or degraded samples).
+- In multi-ancestry cohorts (≥ 100 unrelated samples), ancestry-PC adjustment
+  centers cross-ancestry unrelated pairs near `0` rather than negative values.
+- **Assumptions and `NaN` cases**: dropout invariance assumes allele-symmetric
+  dropout (strong reference-biased dropout in both samples can inflate values).
+  `robust_relatedness` is reported as `NaN` (and `null` in the HTML JSON) when
+  `--sites` is not supplied, when `--unknown` is set, or when a pair has no
+  jointly called polymorphic sites.
 
 Note that for large cohorts, by default, `somalier relate` will subset to interesting sample-pairs so as not to
 balloon the size of the output. By default, pairs that are expected to be unrelated and have a relatedness <= 0.05.
