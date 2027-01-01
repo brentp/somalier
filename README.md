@@ -194,23 +194,12 @@ somalier relate --sites sites.hg38.vcf.gz extracted/*.somalier
 
 In addition to the KING-robust `relatedness` column, `pairs.tsv` includes a
 `robust_relatedness` column (also selectable as an X or Y axis in the interactive
-HTML relatedness plot). It computes
-`2 - (n + IBS0 - IBS2 + shared_hets) / H0`, where `H0` is the expected
-heterozygosity over jointly called sites estimated from panel/cohort allele
-frequencies and (for cohorts with at least 100 unrelated samples) cohort ancestry
-PCs.
-
-Compared with standard KING `relatedness`:
-- It is much less inflated by inbreeding (where excess homozygosity shrinks the
-  KING heterozygosity denominator) and by symmetric allelic dropout (e.g. low-coverage
-  or degraded samples).
-- In multi-ancestry cohorts (≥ 100 unrelated samples), ancestry-PC adjustment
-  centers cross-ancestry unrelated pairs near `0` rather than negative values.
-- **Assumptions and `NaN` cases**: dropout invariance assumes allele-symmetric
-  dropout (strong reference-biased dropout in both samples can inflate values).
-  `robust_relatedness` is reported as `NaN` (and `null` in the HTML JSON) when
-  `--sites` is not supplied, when `--unknown` is set, or when a pair has no
-  jointly called polymorphic sites.
+HTML relatedness plot). It computes `2 - (n + IBS0 - IBS2 + shared_hets) / H0`
+over jointly called sites, making it much less affected by inbreeding, symmetric
+allelic dropout, contamination, and cross-ancestry population structure. It
+requires `--sites` (otherwise `NaN`, or when `--unknown` is set). See
+[Robust Relatedness](robust_relatedness.md) for details on the method,
+`H0` estimation/calibration, and assumptions.
 
 Note that for large cohorts, by default, `somalier relate` will subset to interesting sample-pairs so as not to
 balloon the size of the output. By default, pairs that are expected to be unrelated and have a relatedness <= 0.05.
