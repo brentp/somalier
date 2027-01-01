@@ -1,6 +1,6 @@
 #import somalierpkg/version as _
 
-version       = "0.3.8" #somalierVersion
+version       = "0.3.9" #somalierVersion
 author        = "Brent Pedersen"
 description   = "sample-swap checking directly on BAMs/CRAMs for cancer data"
 license       = "MIT"
