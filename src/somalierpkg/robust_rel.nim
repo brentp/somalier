@@ -769,9 +769,24 @@ proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_vie
   if ratios.len < 45:
     return
   ratios.sort
-  let mid = ratios.len div 2
-  let med = if (ratios.len and 1) == 1: ratios[mid]
-            else: 0.5 * (ratios[mid - 1] + ratios[mid])
+  let
+    nr = ratios.len
+    mid = nr div 2
+    med = if (nr and 1) == 1: ratios[mid]
+          else: 0.5 * (ratios[mid - 1] + ratios[mid])
+  if med <= 1e-6:
+    return
+  # Guard against unmodeled population structure (e.g. a multi-ancestry cohort
+  # below the 100-sample PCA threshold, where cross-population pairs dominate
+  # the median and would inflate H0 for within-population pairs). A genuinely
+  # homogeneous cohort (even when inbred) has a tight unimodal ratio cloud.
+  let
+    p05 = ratios[((nr - 1) * 5) div 100]
+    p25 = ratios[(nr - 1) div 4]
+    p75 = ratios[((nr - 1) * 3) div 4]
+    p95 = ratios[((nr - 1) * 95) div 100]
+  if (p75 - p25) / med > 0.05 or (p95 - p05) / med > 0.10:
+    return
   let alpha = clamp(med, 0.5, 1.5)
   var total = 0.0
   for s in 0 ..< m.site_2pq.len:
