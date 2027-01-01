@@ -1073,7 +1073,7 @@ proc add_prefixed_samples(groups: var seq[pair], samples: seq[string],
     if names.len < 2: continue
     for i in 0..<names.high:
       let A = names[i]
-      for j in 1..names.high:
+      for j in (i + 1)..names.high:
         let B = names[j]
         if A < B:
           groups.add((A, B, 1.0))
@@ -1299,14 +1299,7 @@ proc rel_main*() =
       sib_pairs.mgetOrPut(rel.sample_b, @[]).add(rel.sample_a)
 
     elif rr > 0.96 and rel.ibs0.float / rel.ibs2.float < 0.005:
-      # this should be rare so we do a linear search
-      var sibs = false;
-      for pair in groups:
-        if (pair.a == rel.sample_a and pair.b == rel.sample_b) or (pair.b ==
-            rel.sample_a and pair.a == rel.sample_b):
-          if pair.rel > 0.4:
-            sibs = true
-          break
+      let sibs = expected_relatedness > 0.4
       if not sibs:
         if opts.infer:
           stderr.write_line &"[somalier] apparent identical twins or sample duplicate found with {rel.sample_a} and {rel.sample_b} NOT assuming siblings"
