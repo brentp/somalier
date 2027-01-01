@@ -39,8 +39,8 @@ Equivalently, the per-site term equals $\frac{1}{2}[g_a(2 - g_b) + (2 - g_a)g_b]
    - Per-site allele frequencies are estimated from the unrelated subset with empirical-Bayes shrinkage toward the `--sites` panel AF (`prior = 10` samples), preserving exact monomorphic sites (`0` or `1`).
    - Randomized subspace iteration extracts up to 8 significant ancestry PCs ($\lambda > 4 \times \text{bulk mean}$). Each sample's PC scores are solved by ridge-regularized least squares over its **called sites only** so missing genotypes do not attenuate PC scores.
    - Clamped individual allele frequencies $p_{a,s}, p_{b,s} \in [0, 1]$ give per-site expected heterozygosity $H_{0,s}(a,b) = p_{a,s}(1 - p_{b,s}) + p_{b,s}(1 - p_{a,s})$, centering both same-ancestry and cross-ancestry unrelated pairs near `0`.
-3. **Pairwise `H0` scale calibration (homogeneous or smaller cohorts with `n_pcs == 0` and $\ge 10$ unrelated samples)**:
-   - When PCA does not retain any ancestry PCs (e.g. a single-ancestry cohort or `< 100` unrelated founders such as multi-generation pedigrees), `H0` is calibrated by the median pairwise ratio `(n + IBS0 - IBS2 + shared_hets) / (2 * H0)` across up to 60 unrelated samples (clamped to `[0.5, 1.5]`).
+3. **Pairwise `H0` scale calibration (homogeneous cohorts with `n_pcs == 0` and $\ge 10$ unrelated samples)**:
+   - When PCA does not retain any ancestry PCs (e.g. a single-ancestry cohort or `< 100` unrelated founders such as multi-generation pedigrees), `H0` is calibrated by the median pairwise ratio `(n + IBS0 - IBS2 + shared_hets) / (2 * H0)` across up to 60 unrelated samples (clamped to `[0.5, 1.5]`), guarded by a homogeneity check (`(p75 - p25) / med <= 0.05` and `(p95 - p05) / med <= 0.10`) so multi-ancestry cohorts below the 100-sample PCA threshold are not miscalibrated by cross-population pairs.
    - This removes global-panel AF mismatch (Wahlund effect) without finite-sample plug-in variance bias while preserving invariance to inbreeding and symmetric dropout.
 
 ## Usage, assumptions, and `NaN` cases

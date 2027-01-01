@@ -316,3 +316,47 @@ suite "robust relatedness":
     # Theoretical kinship for an inbred parent (F_p) and child is 2*phi = 0.5*(1 + F_p) = 0.625.
     check abs(unrel_res.robust) < 0.06
     check abs(po_res.robust - 0.5 * (1.0 + f_inbred)) < 0.06
+
+  test "pairwise H0 calibration skips structured multi-ancestry cohorts below PCA threshold":
+    # Two populations with AFs 0.3 and 0.7 (5+5 = 10 unrelated samples, 5,000 sites).
+    # Cross-population pairs dominate the median; calibration must be skipped so
+    # within-population unrelated pairs are not inflated toward first-degree values.
+    let n_sites = 5000
+    var panel_afs = newSeq[float32](n_sites)
+    for s in 0 ..< n_sites: panel_afs[s] = 0.5'f32
+
+    var state = 987654'u64
+    proc next_u01(st: var uint64): float64 =
+      st = st * 6364136223846793005'u64 + 1442695040888963407'u64
+      float64(st shr 11) * (1.0 / float64(1'u64 shl 53))
+
+    var cohort = newSeq[genotypes](10)
+    var views = newSeq[robust_genotype_view](10)
+    var names = newSeq[string](10)
+    for i in 0 ..< 10:
+      let p = if i < 5: 0.3 else: 0.7
+      var g = newSeq[int8](n_sites)
+      for s in 0 ..< n_sites:
+        let a = if next_u01(state) < p: 1 else: 0
+        let b = if next_u01(state) < p: 1 else: 0
+        g[s] = (a + b).int8
+      cohort[i] = make_genotypes(g)
+      views[i] = cohort[i].to_robust_view
+      names[i] = "POP_" & $i
+
+    let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 8)
+    check fit.n_pcs == 0
+    check fit.h0_scale == 1.0
+    # Uncalibrated within-pop pair (2pq_true=0.42 vs panel 0.50 -> ~0.32, NOT 0.56;
+    # and if panel matches pop AF=0.3/0.7 -> ~0.00). Also test panel AF=0.3/0.7 match:
+    let within_panel50 = ibs_and_robust(fit, cohort[0], cohort[1], 0, 1)
+    check within_panel50.robust < 0.38
+
+    # Also test exact reviewer scenario: panel AF matches within-pop heterozygosity
+    # (0.3 -> 2pq=0.42) so uncalibrated within-pop robust ~ 0.00 while cross-pop ratio > 1.
+    var matched_afs = newSeq[float32](n_sites)
+    for s in 0 ..< n_sites: matched_afs[s] = 0.3'f32
+    let fit2 = fit_robust_model(views, names, matched_afs, use_adaptive_af = true, max_pcs = 8)
+    check fit2.h0_scale == 1.0
+    let within_matched = ibs_and_robust(fit2, cohort[0], cohort[1], 0, 1)
+    check abs(within_matched.robust) < 0.06
