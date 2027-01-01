@@ -360,3 +360,130 @@ suite "robust relatedness":
     check fit2.h0_scale == 1.0
     let within_matched = ibs_and_robust(fit2, cohort[0], cohort[1], 0, 1)
     check abs(within_matched.robust) < 0.06
+
+  test "pairwise H0 calibration still runs on low-site-count homogeneous inbred cohorts":
+    # Reproduces 30 unrelated individuals with F=0.25, panel AF=0.5 across 10 seeds
+    # at 500 sites (true AF=0.3 -> ratio 0.84) and 1,000 sites (true AF=0.2 -> ratio 0.64).
+    proc next_u01(st: var uint64): float64 =
+      st = st * 6364136223846793005'u64 + 1442695040888963407'u64
+      float64(st shr 11) * (1.0 / float64(1'u64 shl 53))
+
+    for cfg in [(500, 0.30, 0.84), (1000, 0.20, 0.64)]:
+      let (n_sites, p_true, expected_scale) = cfg
+      let f_inbred = 0.25
+      let p_hom_alt = p_true * p_true + f_inbred * p_true * (1.0 - p_true)
+      let p_het = 2.0 * p_true * (1.0 - p_true) * (1.0 - f_inbred)
+      var panel_afs = newSeq[float32](n_sites)
+      for s in 0 ..< n_sites: panel_afs[s] = 0.5'f32
+      for seed in 0 ..< 10:
+        var state = uint64(10007 * (seed + 1) + n_sites)
+        var cohort = newSeq[genotypes](30)
+        var views = newSeq[robust_genotype_view](30)
+        var names = newSeq[string](30)
+        for i in 0 ..< 30:
+          var g = newSeq[int8](n_sites)
+          for s in 0 ..< n_sites:
+            let u = next_u01(state)
+            if u < p_hom_alt: g[s] = 2'i8
+            elif u < p_hom_alt + p_het: g[s] = 1'i8
+            else: g[s] = 0'i8
+          cohort[i] = make_genotypes(g)
+          views[i] = cohort[i].to_robust_view
+          names[i] = "LOWSITE_" & $i
+        let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 8)
+        check abs(fit.h0_scale - expected_scale) < 0.08
+
+  test "split-half guard rejects moderately structured low-site cohorts":
+    # Reproduces 30 unrelated individuals split 15/15 between two populations
+    # with panel AF matching within-pop heterozygosity across 10 seeds:
+    # 500 sites (0.375/0.625) and 1,000 sites (0.40/0.60).
+    proc next_u01(st: var uint64): float64 =
+      st = st * 6364136223846793005'u64 + 1442695040888963407'u64
+      float64(st shr 11) * (1.0 / float64(1'u64 shl 53))
+
+    for cfg in [(500, 0.375, 0.625), (1000, 0.40, 0.60)]:
+      let (n_sites, p_a, p_b) = cfg
+      var panel_afs = newSeq[float32](n_sites)
+      for s in 0 ..< n_sites: panel_afs[s] = p_a.float32
+      for seed in 0 ..< 10:
+        var state = uint64(31337 * (seed + 1) + n_sites)
+        var cohort = newSeq[genotypes](30)
+        var views = newSeq[robust_genotype_view](30)
+        var names = newSeq[string](30)
+        for i in 0 ..< 30:
+          let p = if i < 15: p_a else: p_b
+          var g = newSeq[int8](n_sites)
+          for s in 0 ..< n_sites:
+            let a = if next_u01(state) < p: 1 else: 0
+            let b = if next_u01(state) < p: 1 else: 0
+            g[s] = (a + b).int8
+          cohort[i] = make_genotypes(g)
+          views[i] = cohort[i].to_robust_view
+          names[i] = "MODSTRUCT_" & $i
+        let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 8)
+        check fit.h0_scale == 1.0
+
+  test "split-half guard is invariant to interleaved missing and singleton-called sites":
+    # Interleave a missing site or a singleton-called site after every called
+    # site in the 1,000-site, 30-sample 0.40/0.60 structured cohort across 20 seeds.
+    proc next_u01(st: var uint64): float64 =
+      st = st * 6364136223846793005'u64 + 1442695040888963407'u64
+      float64(st shr 11) * (1.0 / float64(1'u64 shl 53))
+
+    let n_called = 1000
+    let n_total = n_called * 2
+    var panel_afs = newSeq[float32](n_total)
+    for s in 0 ..< n_total: panel_afs[s] = 0.40'f32
+    for add_singletons in [false, true]:
+      for seed in 0 ..< 20:
+        var state = uint64(54321 * (seed + 1) + (if add_singletons: 99 else: 0))
+        var cohort = newSeq[genotypes](30)
+        var views = newSeq[robust_genotype_view](30)
+        var names = newSeq[string](30)
+        for i in 0 ..< 30:
+          let p = if i < 15: 0.40 else: 0.60
+          var g = newSeq[int8](n_total)
+          for s in 0 ..< n_total: g[s] = -1'i8
+          for k in 0 ..< n_called:
+            let a = if next_u01(state) < p: 1 else: 0
+            let b = if next_u01(state) < p: 1 else: 0
+            g[2 * k] = (a + b).int8
+            if add_singletons and (k mod 30 == i):
+              g[2 * k + 1] = 0'i8
+          cohort[i] = make_genotypes(g)
+          views[i] = cohort[i].to_robust_view
+          names[i] = "INTER_" & $i
+        let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 8)
+        check fit.h0_scale == 1.0
+
+  test "calibration uses the exact same pair set as the split-half guard":
+    # 12 fully covered samples from pop A (AF=0.3) and 18 partially covered samples
+    # (100/200 sites) from pop B (AF=0.7) on a 200-site panel (panel AF=0.3).
+    # Low-H0 cross-population pairs must not enter ratios without entering split_pairs.
+    proc next_u01(st: var uint64): float64 =
+      st = st * 6364136223846793005'u64 + 1442695040888963407'u64
+      float64(st shr 11) * (1.0 / float64(1'u64 shl 53))
+
+    let n_sites = 200
+    var panel_afs = newSeq[float32](n_sites)
+    for s in 0 ..< n_sites: panel_afs[s] = 0.30'f32
+    for seed in 0 ..< 10:
+      var state = uint64(80801 * (seed + 1))
+      var cohort = newSeq[genotypes](30)
+      var views = newSeq[robust_genotype_view](30)
+      var names = newSeq[string](30)
+      for i in 0 ..< 30:
+        let is_pop_a = i < 12
+        let p = if is_pop_a: 0.30 else: 0.70
+        let called_end = if is_pop_a: n_sites else: 100
+        var g = newSeq[int8](n_sites)
+        for s in 0 ..< n_sites: g[s] = -1'i8
+        for s in 0 ..< called_end:
+          let a = if next_u01(state) < p: 1 else: 0
+          let b = if next_u01(state) < p: 1 else: 0
+          g[s] = (a + b).int8
+        cohort[i] = make_genotypes(g)
+        views[i] = cohort[i].to_robust_view
+        names[i] = "MIX_" & $i
+      let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 8)
+      check abs(fit.h0_scale - 1.0) < 0.08

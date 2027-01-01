@@ -733,18 +733,57 @@ proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_vie
       chosen[i] = unrelated[(i * (unrelated.len - 1)) div (cal_n - 1)]
 
   let min_joint = min(100, max(1, site_count div 2))
-  var ratios = newSeqOfCap[float64]((cal_n * (cal_n - 1)) div 2)
+  let cap = (cal_n * (cal_n - 1)) div 2
+  var ratios = newSeqOfCap[float64](cap)
+  var h0_vals = newSeqOfCap[float64](cap)
+  # Deterministically partition sites into two independent random halves via
+  # splitmix64 bitmasks. Unlike index-parity or sample-count heuristics, a
+  # random per-site bit partition is invariant to any pattern of missing,
+  # singleton, monomorphic, or block-structured sites.
+  let n_words = views[chosen[0]].hom_ref.len
+  var half_a_mask = newSeq[uint64](n_words)
+  var half_b_mask = newSeq[uint64](n_words)
+  var total_2pq_e = 0.0
+  var total_2pq_o = 0.0
+  var mask_state = 0x243f6a8885a308d3'u64
+  for w in 0 ..< n_words:
+    let
+      site_base = w shl 6
+      rem = site_count - site_base
+      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+      ma = next_splitmix64_local(mask_state) and valid_mask
+      mb = (not ma) and valid_mask
+    half_a_mask[w] = ma
+    half_b_mask[w] = mb
+    var bits = ma
+    while bits != 0'u64:
+      let bit = countTrailingZeroBits(bits)
+      total_2pq_e += m.site_2pq[site_base + bit]
+      bits = bits and (bits - 1'u64)
+    bits = mb
+    while bits != 0'u64:
+      let bit = countTrailingZeroBits(bits)
+      total_2pq_o += m.site_2pq[site_base + bit]
+      bits = bits and (bits - 1'u64)
+  var split_pairs = newSeqOfCap[tuple[ia, ib: int, re, ro: float64]](cap)
+  var row_sum_e = newSeq[float64](cal_n)
+  var row_sum_o = newSeq[float64](cal_n)
+  var row_cnt = newSeq[int](cal_n)
   for ia in 0 ..< cal_n:
     let a = chosen[ia]
     let va = views[a]
     for ib in ia + 1 ..< cal_n:
       let b = chosen[ib]
       let vb = views[b]
-      var n_joint = 0
-      var ibs0 = 0
-      var ibs2 = 0
-      var shared_hets = 0
-      for w in 0 ..< va.hom_ref.len:
+      var n_e = 0
+      var n_o = 0
+      var ibs0_e = 0
+      var ibs0_o = 0
+      var ibs2_e = 0
+      var ibs2_o = 0
+      var sh_e = 0
+      var sh_o = 0
+      for w in 0 ..< n_words:
         let
           site_base = w shl 6
           rem = site_count - site_base
@@ -756,19 +795,81 @@ proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_vie
           b1 = vb.het.words[w] and valid_mask
           b2 = vb.hom_alt.words[w] and valid_mask
           joint = (a0 or a1 or a2) and (b0 or b1 or b2)
-        n_joint += countSetBits(joint)
-        shared_hets += countSetBits(a1 and b1)
-        ibs0 += countSetBits((a0 and b2) or (a2 and b0))
-        ibs2 += countSetBits((a0 and b0) or (a1 and b1) or (a2 and b2))
+          sh_w = a1 and b1
+          ibs0_w = (a0 and b2) or (a2 and b0)
+          ibs2_w = (a0 and b0) or sh_w or (a2 and b2)
+          ma = half_a_mask[w]
+          mb = half_b_mask[w]
+        n_e += countSetBits(joint and ma)
+        n_o += countSetBits(joint and mb)
+        sh_e += countSetBits(sh_w and ma)
+        sh_o += countSetBits(sh_w and mb)
+        ibs0_e += countSetBits(ibs0_w and ma)
+        ibs0_o += countSetBits(ibs0_w and mb)
+        ibs2_e += countSetBits(ibs2_w and ma)
+        ibs2_o += countSetBits(ibs2_w and mb)
+      let n_joint = n_e + n_o
       if n_joint < min_joint: continue
-      let h0 = m.joint_expected_het(va, vb, n_joint, a, b)
-      if h0 <= 1e-6: continue
-      let num = (n_joint + ibs0 - ibs2 + shared_hets).float64
-      ratios.add(num / (2.0 * h0))
+      var h0_e = total_2pq_e
+      var h0_o = total_2pq_o
+      if n_joint < site_count:
+        if n_joint * 2 < site_count:
+          h0_e = 0.0
+          h0_o = 0.0
+          for w in 0 ..< n_words:
+            let
+              site_base = w shl 6
+              ak = va.hom_ref.words[w] or va.het.words[w] or va.hom_alt.words[w]
+              bk = vb.hom_ref.words[w] or vb.het.words[w] or vb.hom_alt.words[w]
+              jk = ak and bk
+            var jma = jk and half_a_mask[w]
+            while jma != 0'u64:
+              let bit = countTrailingZeroBits(jma)
+              h0_e += m.site_2pq[site_base + bit]
+              jma = jma and (jma - 1'u64)
+            var jmb = jk and half_b_mask[w]
+            while jmb != 0'u64:
+              let bit = countTrailingZeroBits(jmb)
+              h0_o += m.site_2pq[site_base + bit]
+              jmb = jmb and (jmb - 1'u64)
+        else:
+          var miss_e = 0.0
+          var miss_o = 0.0
+          for w in 0 ..< n_words:
+            let
+              site_base = w shl 6
+              ak = va.hom_ref.words[w] or va.het.words[w] or va.hom_alt.words[w]
+              bk = vb.hom_ref.words[w] or vb.het.words[w] or vb.hom_alt.words[w]
+              missing = not (ak and bk)
+            var mma = missing and half_a_mask[w]
+            while mma != 0'u64:
+              let bit = countTrailingZeroBits(mma)
+              miss_e += m.site_2pq[site_base + bit]
+              mma = mma and (mma - 1'u64)
+            var mmb = missing and half_b_mask[w]
+            while mmb != 0'u64:
+              let bit = countTrailingZeroBits(mmb)
+              miss_o += m.site_2pq[site_base + bit]
+              mmb = mmb and (mmb - 1'u64)
+          h0_e = max(0.0, total_2pq_e - miss_e)
+          h0_o = max(0.0, total_2pq_o - miss_o)
+      if h0_e < 10.0 or h0_o < 10.0: continue
+      let h0 = h0_e + h0_o
+      let num_e = (n_e + ibs0_e - ibs2_e + sh_e).float64
+      let num_o = (n_o + ibs0_o - ibs2_o + sh_o).float64
+      ratios.add((num_e + num_o) / (2.0 * h0))
+      h0_vals.add(h0)
+      let re = num_e / (2.0 * h0_e)
+      let ro = num_o / (2.0 * h0_o)
+      split_pairs.add((ia, ib, re, ro))
+      row_sum_e[ia] += re; row_sum_e[ib] += re
+      row_sum_o[ia] += ro; row_sum_o[ib] += ro
+      row_cnt[ia].inc; row_cnt[ib].inc
 
   if ratios.len < 45:
     return
   ratios.sort
+  h0_vals.sort
   let
     nr = ratios.len
     mid = nr div 2
@@ -776,16 +877,60 @@ proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_vie
           else: 0.5 * (ratios[mid - 1] + ratios[mid])
   if med <= 1e-6:
     return
-  # Guard against unmodeled population structure (e.g. a multi-ancestry cohort
-  # below the 100-sample PCA threshold, where cross-population pairs dominate
-  # the median and would inflate H0 for within-population pairs). A genuinely
-  # homogeneous cohort (even when inbred) has a tight unimodal ratio cloud.
+  # Split-half reproducibility check: double-center split-half pairwise ratios
+  # (removing sample-level additive noise) and estimate both split-half
+  # correlation dc_r and noise-cancelled reproducible structural SD
+  # sigma_struct = sqrt(cov(de, do)). Reject whenever reproducible structure
+  # is both statistically significant (dc_r > r_limit) and practically large
+  # enough to bias relatedness (sigma_struct / med > 0.020), so subtle within-
+  # ancestry diversity on large panels (e.g. CEPH ~0.005) still calibrates.
+  var row_mean_e = newSeq[float64](cal_n)
+  var row_mean_o = newSeq[float64](cal_n)
+  var sum_e = 0.0
+  var sum_o = 0.0
+  var active = 0
+  for i in 0 ..< cal_n:
+    if row_cnt[i] > 0:
+      row_mean_e[i] = row_sum_e[i] / row_cnt[i].float64
+      row_mean_o[i] = row_sum_o[i] / row_cnt[i].float64
+      sum_e += row_mean_e[i]
+      sum_o += row_mean_o[i]
+      active.inc
+  if active < 4:
+    return
+  let mean_e = sum_e / active.float64
+  let mean_o = sum_o / active.float64
+  var sxx = 0.0
+  var syy = 0.0
+  var sxy = 0.0
+  for sp in split_pairs:
+    let de = sp.re - row_mean_e[sp.ia] - row_mean_e[sp.ib] + mean_e
+    let do_v = sp.ro - row_mean_o[sp.ia] - row_mean_o[sp.ib] + mean_o
+    sxx += de * de
+    syy += do_v * do_v
+    sxy += de * do_v
+  if sxx <= 1e-18 or syy <= 1e-18:
+    return
+  if sxy > 0.0:
+    let dc_r = sxy / sqrt(sxx * syy)
+    let sigma_struct = sqrt(sxy / split_pairs.len.float64)
+    let dof = max(1, split_pairs.len - active)
+    let r_limit = max(0.25, 3.5 / sqrt(dof.float64))
+    if dc_r > r_limit and sigma_struct / med > 0.020:
+      return
+
+  # Also guard overall dispersion against expected binomial sampling SE ~ 1/sqrt(H_eff).
   let
     p05 = ratios[((nr - 1) * 5) div 100]
     p25 = ratios[(nr - 1) div 4]
     p75 = ratios[((nr - 1) * 3) div 4]
     p95 = ratios[((nr - 1) * 95) div 100]
-  if (p75 - p25) / med > 0.05 or (p95 - p05) / med > 0.10:
+    p25_h0 = h0_vals[(nr - 1) div 4]
+    h_eff = max(1.0, med * p25_h0)
+    se_null = 1.0 / sqrt(h_eff)
+    iqr_limit = max(0.05, 1.8 * se_null)
+    spread_limit = max(0.10, 4.0 * se_null)
+  if (p75 - p25) / med > iqr_limit or (p95 - p05) / med > spread_limit:
     return
   let alpha = clamp(med, 0.5, 1.5)
   var total = 0.0
@@ -796,15 +941,20 @@ proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_vie
   m.base_pq = 0.5 * total
   m.h0_scale = alpha
 
-proc robust_relatedness*(m: RobustModel, first_gt, second_gt: robust_genotype_view,
-    n, ibs0, ibs2, shared_hets: uint16, first, second: int): float64 {.inline.} =
+proc robust_relatedness_and_h0*(m: RobustModel, first_gt, second_gt: robust_genotype_view,
+    n, ibs0, ibs2, shared_hets: uint16, first, second: int): tuple[rel: float64, h0: float64] {.inline.} =
   if m.site_count == 0 or m.base_pq <= 0.0 or n == 0'u16:
-    return NaN
+    return (NaN, 0.0)
   let h0 = m.joint_expected_het(first_gt, second_gt, n.int, first, second)
   if h0 <= 1e-6:
-    return NaN
+    return (NaN, h0)
   # Use n + ibs0 - ibs2 + shared_hets (algebraically equal to
   # het_ab - shared_hets + 2*ibs0) in widened int arithmetic to avoid the
   # historical uint16 clamp on het_ab.
   let numerator = n.int + ibs0.int - ibs2.int + shared_hets.int
-  2.0 - numerator.float64 / h0
+  (2.0 - numerator.float64 / h0, h0)
+
+proc robust_relatedness*(m: RobustModel, first_gt, second_gt: robust_genotype_view,
+    n, ibs0, ibs2, shared_hets: uint16, first, second: int): float64 {.inline.} =
+  m.robust_relatedness_and_h0(first_gt, second_gt, n, ibs0, ibs2, shared_hets,
+    first, second).rel
