@@ -264,3 +264,55 @@ suite "robust relatedness":
     check 121 notin unrel
     let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 0)
     check fit.used_adaptive_af
+
+  test "pairwise H0 calibration removes panel-AF mismatch bias on small inbred cohorts":
+    # 30 unrelated inbred samples (F=0.25) + 1 child of sample 0 and sample 1.
+    # Panel says AF=0.50 (2pq=0.50), true cohort AF=0.20 (2pq=0.32, ratio=0.64).
+    let n_sites = 4000
+    let p_true = 0.20
+    let f_inbred = 0.25
+    let p_hom_alt = p_true * p_true + f_inbred * p_true * (1.0 - p_true)
+    let p_het = 2.0 * p_true * (1.0 - p_true) * (1.0 - f_inbred)
+    var panel_afs = newSeq[float32](n_sites)
+    for s in 0 ..< n_sites: panel_afs[s] = 0.5'f32
+
+    var state = 271828'u64
+    proc next_u01(st: var uint64): float64 =
+      st = st * 6364136223846793005'u64 + 1442695040888963407'u64
+      float64(st shr 11) * (1.0 / float64(1'u64 shl 53))
+
+    var raw_g = newSeq[seq[int8]](31)
+    for i in 0 ..< 30:
+      raw_g[i] = newSeq[int8](n_sites)
+      for s in 0 ..< n_sites:
+        let u = next_u01(state)
+        if u < p_hom_alt: raw_g[i][s] = 2'i8
+        elif u < p_hom_alt + p_het: raw_g[i][s] = 1'i8
+        else: raw_g[i][s] = 0'i8
+    # Sample 30 is child of sample 0 and sample 1
+    raw_g[30] = newSeq[int8](n_sites)
+    for s in 0 ..< n_sites:
+      let g0 = raw_g[0][s]
+      let g1 = raw_g[1][s]
+      let a0 = if g0 == 0: 0 elif g0 == 2: 1 else: (if next_u01(state) < 0.5: 1 else: 0)
+      let a1 = if g1 == 0: 0 elif g1 == 2: 1 else: (if next_u01(state) < 0.5: 1 else: 0)
+      raw_g[30][s] = (a0 + a1).int8
+
+    var cohort = newSeq[genotypes](31)
+    var views = newSeq[robust_genotype_view](31)
+    var names = newSeq[string](31)
+    for i in 0 ..< 31:
+      cohort[i] = make_genotypes(raw_g[i])
+      views[i] = cohort[i].to_robust_view
+      names[i] = "INBRED_" & $i
+
+    let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 8)
+    check not fit.used_adaptive_af
+    check fit.n_pcs == 0
+    check abs(fit.h0_scale - 0.64) < 0.04
+
+    let unrel_res = ibs_and_robust(fit, cohort[2], cohort[3], 2, 3)
+    let po_res = ibs_and_robust(fit, cohort[0], cohort[30], 0, 30)
+    # Theoretical kinship for an inbred parent (F_p) and child is 2*phi = 0.5*(1 + F_p) = 0.625.
+    check abs(unrel_res.robust) < 0.06
+    check abs(po_res.robust - 0.5 * (1.0 + f_inbred)) < 0.06

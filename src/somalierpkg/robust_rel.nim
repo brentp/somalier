@@ -20,6 +20,8 @@ import ./bitset
 const
   robust_unrelated_max_subsample* = 512
   robust_unrelated_min_for_adaptive* = 100
+  robust_unrelated_min_for_calibrate* = 10
+  robust_calibrate_max_samples* = 60
   robust_unrelated_king_cutoff* = 0.08'f64
   robust_af_prior_samples* = 10.0'f32
   robust_pc_eigen_ratio* = 4.0'f64
@@ -48,6 +50,7 @@ type
     sample_p*: seq[float32]  # optional cached clamped p_is [N * S] when N*S <= 100M
     unrelated_count*: int
     used_adaptive_af*: bool
+    h0_scale*: float64
 
 proc to_robust_bitset_view*(value: bitset): robust_bitset_view {.inline.} =
   result.len = value.len
@@ -89,6 +92,7 @@ proc init_robust_model*(afs: openArray[float32]): RobustModel =
     result.site_2pq[i] = two_pq
   result.base_pq = pq
   result.total_2pq = total
+  result.h0_scale = 1.0
 
 proc count_called_sites*(gt: robust_genotype_view, site_count: int): int {.inline.} =
   for w in 0 ..< gt.hom_ref.len:
@@ -359,6 +363,9 @@ proc compute_sample_pc_score*(m: RobustModel, gt: robust_genotype_view,
       gram[r * k + c] = gram[c * k + r]
   solve_spd(gram, rhs, k, u_out)
 
+proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_view],
+    unrelated: openArray[int])
+
 proc fit_robust_model*(views: openArray[robust_genotype_view],
     sample_names: openArray[string], panel_afs: openArray[float32],
     use_adaptive_af: bool = true, max_pcs: int = 8): RobustModel =
@@ -412,6 +419,8 @@ proc fit_robust_model*(views: openArray[robust_genotype_view],
   result.used_adaptive_af = do_adaptive
 
   if max_pcs <= 0 or unrelated.len < robust_unrelated_min_for_adaptive:
+    if use_adaptive_af:
+      result.calibrate_h0_scale(views, unrelated)
     return
 
   # Build standardized dosage matrix Xu [n_u x S] on the unrelated subset and
@@ -532,6 +541,8 @@ proc fit_robust_model*(views: openArray[robust_genotype_view],
     else:
       break
   if keep.len == 0:
+    if use_adaptive_af:
+      result.calibrate_h0_scale(views, unrelated)
     return
 
   let n_keep = keep.len
@@ -701,6 +712,74 @@ proc joint_expected_het*(m: RobustModel, first_gt, second_gt: robust_genotype_vi
       sum_called += m.pc_site_het(site_base + bit, first, second)
       joint = joint and (joint - 1'u64)
   sum_called
+
+proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_view],
+    unrelated: openArray[int]) =
+  ## Calibrate H0 scale on homogeneous cohorts (n_pcs == 0) using the median
+  ## pairwise ratio (n + ibs0 - ibs2 + shared_hets) / (2 * H0) over the
+  ## mutually unrelated subset. In expectation this ratio equals H_true / H0
+  ## regardless of individual inbreeding F or symmetric allelic dropout, and
+  ## avoids finite-sample plug-in variance bias on small cohorts.
+  let site_count = m.site_count
+  if m.n_pcs != 0 or site_count == 0 or m.base_pq <= 0.0 or
+      unrelated.len < robust_unrelated_min_for_calibrate:
+    return
+  let cal_n = min(unrelated.len, robust_calibrate_max_samples)
+  var chosen = newSeq[int](cal_n)
+  if cal_n == unrelated.len:
+    for i in 0 ..< cal_n: chosen[i] = unrelated[i]
+  else:
+    for i in 0 ..< cal_n:
+      chosen[i] = unrelated[(i * (unrelated.len - 1)) div (cal_n - 1)]
+
+  let min_joint = min(100, max(1, site_count div 2))
+  var ratios = newSeqOfCap[float64]((cal_n * (cal_n - 1)) div 2)
+  for ia in 0 ..< cal_n:
+    let a = chosen[ia]
+    let va = views[a]
+    for ib in ia + 1 ..< cal_n:
+      let b = chosen[ib]
+      let vb = views[b]
+      var n_joint = 0
+      var ibs0 = 0
+      var ibs2 = 0
+      var shared_hets = 0
+      for w in 0 ..< va.hom_ref.len:
+        let
+          site_base = w shl 6
+          rem = site_count - site_base
+          valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+          a0 = va.hom_ref.words[w] and valid_mask
+          a1 = va.het.words[w] and valid_mask
+          a2 = va.hom_alt.words[w] and valid_mask
+          b0 = vb.hom_ref.words[w] and valid_mask
+          b1 = vb.het.words[w] and valid_mask
+          b2 = vb.hom_alt.words[w] and valid_mask
+          joint = (a0 or a1 or a2) and (b0 or b1 or b2)
+        n_joint += countSetBits(joint)
+        shared_hets += countSetBits(a1 and b1)
+        ibs0 += countSetBits((a0 and b2) or (a2 and b0))
+        ibs2 += countSetBits((a0 and b0) or (a1 and b1) or (a2 and b2))
+      if n_joint < min_joint: continue
+      let h0 = m.joint_expected_het(va, vb, n_joint, a, b)
+      if h0 <= 1e-6: continue
+      let num = (n_joint + ibs0 - ibs2 + shared_hets).float64
+      ratios.add(num / (2.0 * h0))
+
+  if ratios.len < 45:
+    return
+  ratios.sort
+  let mid = ratios.len div 2
+  let med = if (ratios.len and 1) == 1: ratios[mid]
+            else: 0.5 * (ratios[mid - 1] + ratios[mid])
+  let alpha = clamp(med, 0.5, 1.5)
+  var total = 0.0
+  for s in 0 ..< m.site_2pq.len:
+    m.site_2pq[s] *= alpha
+    total += m.site_2pq[s]
+  m.total_2pq = total
+  m.base_pq = 0.5 * total
+  m.h0_scale = alpha
 
 proc robust_relatedness*(m: RobustModel, first_gt, second_gt: robust_genotype_view,
     n, ibs0, ibs2, shared_hets: uint16, first, second: int): float64 {.inline.} =
