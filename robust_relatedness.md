@@ -1,6 +1,6 @@
 # Robust Relatedness (`robust_relatedness`)
 
-Starting in v0.3.8, `somalier relate` reports an additional `robust_relatedness` column in `pairs.tsv` and exposes **Robust relatedness** as an X/Y axis option in the interactive HTML relatedness plot. It estimates $2\phi$ (0 for unrelated, 0.25 for 2nd-degree, 0.5 for 1st-degree, 1.0 for identical/duplicate) while avoiding the main failure modes of KING-robust relatedness.
+Starting in v0.3.8, `somalier relate` reports an additional `robust_relatedness` column in `pairs.tsv` and exposes **Robust relatedness** as an X/Y axis option in the interactive HTML relatedness plot. It estimates $2\phi$ (0 for unrelated, 0.25 for 2nd-degree, 0.5 for 1st-degree, 1.0 for identical/duplicate) while avoiding several failure modes of KING-robust relatedness. See the [limitations](#usage-assumptions-and-nan-cases) for contaminated samples and small or mixed-ancestry cohorts.
 
 ## Why KING `relatedness` can be biased
 
@@ -10,8 +10,8 @@ Somalier's standard KING-robust estimator normalizes by observed heterozygosity:
 KING = (shared_hets - 2 * IBS0) / (0.5 * (hets_a + hets_b))
 ```
 
-Because observed heterozygosity sits in the denominator:
-- **Inbreeding ($F > 0$) or symmetric allelic dropout** reduces observed hets and inflates relatedness.
+This assumes genotypes in Hardy-Weinberg proportions, so it is biased when they are not:
+- **Inbreeding ($F > 0$) or symmetric allelic dropout** replaces hets with homozygotes, which adds `IBS0` and shrinks the denominator, pushing unrelated pairs strongly negative and lowering related pairs.
 - **Sample contamination** converts homozygotes into false heterozygotes, erasing `IBS0` and creating large clusters of false `KING > 0.2` pairs.
 - **Population structure** causes excess `IBS0` between ancestries, pushing cross-ancestry unrelated pairs strongly negative.
 
@@ -34,7 +34,7 @@ Equivalently, the per-site term equals $\frac{1}{2}[g_a(2 - g_b) + (2 - g_a)g_b]
 
 `H0` is always summed strictly over the pair's **jointly called** autosomal sites so missingness correlated with allele frequency does not bias the score:
 
-1. **Unrelated training subset**: `somalier` deterministically selects up to 512 mutually unrelated samples (`KING < 0.08`) in sample-name order, excluding blank/failed samples using a cohort-relative call-count floor (half the 75th-percentile called-site count among non-blank samples, so exome/RNA-seq/targeted cohorts covering `< 50%` of the sites VCF still qualify).
+1. **Unrelated training subset**: `somalier` deterministically selects up to 512 mutually unrelated samples (`KING < 0.08`), adding those with the fewest apparent relatives first (ties in sample-name order) so a contaminated sample cannot displace the clean ones, and excluding blank/failed samples using a cohort-relative call-count floor (half the 75th-percentile called-site count among non-blank samples, so exome/RNA-seq/targeted cohorts covering `< 50%` of the sites VCF still qualify).
 2. **Cohort-adaptive allele frequencies & ancestry PCs ($\ge 100$ unrelated samples)**:
    - Per-site allele frequencies are estimated from the unrelated subset with empirical-Bayes shrinkage toward the `--sites` panel AF (`prior = 10` samples), preserving exact monomorphic sites (`0` or `1`).
    - Randomized subspace iteration extracts up to 8 significant ancestry PCs ($\lambda > 4 \times \text{bulk mean}$). Each sample's PC scores are solved by ridge-regularized least squares over its **called sites only** so missing genotypes do not attenuate PC scores.
@@ -49,6 +49,9 @@ Equivalently, the per-site term equals $\frac{1}{2}[g_a(2 - g_b) + (2 - g_a)g_b]
   ```sh
   somalier relate --sites sites.hg38.vcf.gz extracted/*.somalier
   ```
-- In exhaustive mode, `robust_relatedness` is **reporting-only**: it does not alter pair selection, `groups.tsv` family joining, or pedigree inference. In sparse Q4/HNSW mode (when built with `-d:somalier_usearch`), it additionally guards two-hop anchor selection against contaminated hubs (`robust_relatedness > 0.05` when finite) and keeps retrieved candidates with `robust_relatedness > 0.10` and sufficient joint expected heterozygosity (`H0 >= 20`) in `pairs.tsv` and HTML (without changing `groups.tsv` or pedigree inference).
+- `robust_relatedness` is **reporting-only**: it does not alter pair selection, `groups.tsv` family joining, or pedigree inference.
 - **Reference-biased dropout** (where heterozygotes preferentially drop to `0/0` in both samples) shifts $\mathbb{E}[g]$ away from $2p$ and does not cancel.
+- **Contamination** lowers `robust_relatedness` for truly related pairs. Sites where the contaminant's genotype differs tend to become no-calls, so the sites that remain are not a random subset. In simulations (10,000 sites, 30x, single ancestry), 5% contamination of one sample lowered duplicates from 1.0 to about 0.75 and parent-child pairs from 0.5 to about 0.37; with both samples contaminated at 5% these were about 0.52 and 0.28. Unrelated pairs stayed near 0, except when both samples were 15% contaminated and either shared a contaminant (about 0.17) or also had 30% allelic dropout (about 0.11). Check `relatedness` and `contamination_charr` as well before concluding that two samples do not match.
+- **Mixed-ancestry cohorts with `< 100` unrelated samples** get neither ancestry PCs nor `H0` calibration, so same-ancestry pairs can be inflated. In simulations with three populations, same-ancestry unrelated pairs scored about 0.10 at $F_{ST} = 0.05$ and 0.24 at $F_{ST} = 0.12$.
+- **Ancestries with only a few samples** in a larger cohort can be under-scored. In simulations with about 6 unrelated samples from a second population ($F_{ST} = 0.12$), same-ancestry unrelated pairs scored about -0.11 and 2nd-degree pairs about 0.13; the effect mostly disappeared by about 15 samples.
 - Returns **`NaN`** (and `null` in HTML JSON) when `--sites` is omitted, when `-u/--unknown` is enabled, or when a pair has no jointly called polymorphic sites ($H_0 \le 10^{-6}$).

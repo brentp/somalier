@@ -189,8 +189,10 @@ In addition to the KING-robust `relatedness` column, `pairs.tsv` includes a
 `robust_relatedness` column (also selectable as an X or Y axis in the interactive
 HTML relatedness plot). It computes `2 - (n + IBS0 - IBS2 + shared_hets) / H0`
 over jointly called sites, making it much less affected by inbreeding, symmetric
-allelic dropout, contamination, and cross-ancestry population structure. It
-requires `--sites` (otherwise `NaN`, or when `--unknown` is set). See
+allelic dropout, and cross-ancestry population structure. It also avoids most of the
+false relatedness that contamination creates between unrelated samples, but
+contamination lowers it for truly related pairs, including duplicates, so do not use it
+alone to check for sample swaps. It requires `--sites` (otherwise `NaN`, or when `--unknown` is set). See
 [Robust Relatedness](robust_relatedness.md) for details on the method,
 `H0` estimation/calibration, and assumptions.
 
