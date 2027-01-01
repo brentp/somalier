@@ -15,6 +15,7 @@ static:
 const
   q4_projection_version = "splitmix64-rademacher-v1"
   q4_two_hop_anchor_rel = 0.20'f64
+  q4_two_hop_anchor_robust_floor = 0.05'f64
 
 type
   q4_rescue_window = object
@@ -243,46 +244,75 @@ proc q4_build_std_lut(frequencies: openArray[float32]): seq[array[3, float32]] =
 
 proc q4_fill_standardized_row(arena: ptr UncheckedArray[uint64], stride, sample,
     site_count: int, std_lut: openArray[array[3, float32]],
-    dst: ptr UncheckedArray[float32]): tuple[sum_x2: float64, n_called: int] {.inline.} =
-  ## Fill one standardized genotype row directly from the bitset arena while
-  ## accumulating squared norm and called-site count for inbreeding estimation.
+    dst: ptr UncheckedArray[float32]): int {.inline.} =
+  ## Fill one standardized genotype row directly from the bitset arena and
+  ## return the called-site count.
   let base = sample * 3 * stride
-  var sum_x2 = 0.0'f64
   var called = 0
   for w in 0 ..< stride:
     let
-      w0 = arena[base + w]
-      w1 = arena[base + stride + w]
-      w2 = arena[base + 2 * stride + w]
       site_base = w shl 6
+      rem = site_count - site_base
+      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+      w0 = arena[base + w] and valid_mask
+      w1 = arena[base + stride + w] and valid_mask
+      w2 = arena[base + 2 * stride + w] and valid_mask
     var m0 = w0
     while m0 != 0'u64:
       let bit = countTrailingZeroBits(m0)
       let site = site_base + bit
-      let v = std_lut[site][0]
-      dst[site] = v
-      sum_x2 += v.float64 * v.float64
+      dst[site] = std_lut[site][0]
       called.inc
       m0 = m0 and (m0 - 1'u64)
     var m1 = w1
     while m1 != 0'u64:
       let bit = countTrailingZeroBits(m1)
       let site = site_base + bit
-      let v = std_lut[site][1]
-      dst[site] = v
-      sum_x2 += v.float64 * v.float64
+      dst[site] = std_lut[site][1]
       called.inc
       m1 = m1 and (m1 - 1'u64)
     var m2 = w2
     while m2 != 0'u64:
       let bit = countTrailingZeroBits(m2)
       let site = site_base + bit
-      let v = std_lut[site][2]
-      dst[site] = v
-      sum_x2 += v.float64 * v.float64
+      dst[site] = std_lut[site][2]
       called.inc
       m2 = m2 and (m2 - 1'u64)
-  (sum_x2, called)
+  called
+
+proc q4_joint_called_count(arena: ptr UncheckedArray[uint64], stride,
+    first, second, site_count: int): int {.inline.} =
+  let
+    base_a = first * 3 * stride
+    base_b = second * 3 * stride
+  for w in 0 ..< stride:
+    let
+      site_base = w shl 6
+      rem = site_count - site_base
+      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+      a_known = arena[base_a + w] or arena[base_a + stride + w] or arena[base_a + 2 * stride + w]
+      b_known = arena[base_b + w] or arena[base_b + stride + w] or arena[base_b + 2 * stride + w]
+    result += countSetBits(a_known and b_known and valid_mask)
+
+proc q4_het_count(gt: robust_genotype_view, site_count: int): int {.inline.} =
+  for w in 0 ..< gt.het.len:
+    let
+      site_base = w shl 6
+      rem = site_count - site_base
+      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+    result += countSetBits(gt.het.words[w] and valid_mask)
+
+proc q4_miss_scale(arena: ptr UncheckedArray[uint64], stride, low, high,
+    site_count, na, nb: int): float32 {.inline.} =
+  ## Undo cosine attenuation caused by uncalled sites zeroed in the standardized
+  ## vector: E[cos] scales by n_joint / sqrt(n_a * n_b). Bounded to [1.0, 2.0]
+  ## and disabled when overlap is below 500 sites to avoid amplifying noise.
+  if arena == nil or (na >= site_count and nb >= site_count):
+    return 1.0'f32
+  let n_joint = q4_joint_called_count(arena, stride, low, high, site_count)
+  if n_joint < 500:
+    return 1.0'f32
+  clamp(sqrt(na.float64 * nb.float64) / n_joint.float64, 1.0, 2.0).float32
 
 proc q4_projection_matrix(site_count: int): Tensor[float32] =
   result = newTensorUninit[float32](site_count, projection_dimensions)
@@ -294,11 +324,10 @@ proc q4_projection_matrix(site_count: int): Tensor[float32] =
 
 proc q4_standardized_batch(final: relation_matrices,
     std_lut: openArray[array[3, float32]], first, stop: int,
-    sum_x2_out: var seq[float64], n_called_out: var seq[int]): Tensor[float32] =
+    n_called_out: var seq[int]): Tensor[float32] =
   let site_count = std_lut.len
   let batch_len = stop - first
   result = zeros[float32](batch_len, site_count)
-  sum_x2_out.setLen(batch_len)
   n_called_out.setLen(batch_len)
   if site_count == 0 or batch_len == 0: return
   let arena = cast[ptr UncheckedArray[uint64]](unsafeAddr final.autosomal_arena[0])
@@ -306,10 +335,8 @@ proc q4_standardized_batch(final: relation_matrices,
   let dst_base = result.toUnsafeView
   for local in 0 ..< batch_len:
     let row_ptr = cast[ptr UncheckedArray[float32]](addr dst_base[local * site_count])
-    let stats = q4_fill_standardized_row(arena, stride, first + local,
+    n_called_out[local] = q4_fill_standardized_row(arena, stride, first + local,
       site_count, std_lut, row_ptr)
-    sum_x2_out[local] = stats.sum_x2
-    n_called_out[local] = stats.n_called
 
 proc q4_try_quantize_row(row: ptr UncheckedArray[float32],
     record: var Q4Record): bool {.inline.} =
@@ -538,8 +565,8 @@ proc q4_load_and_index(paths: seq[string], sites_path: string,
 
   var inbred_scale = newSeq[float32](sample_count)
   for i in 0 ..< sample_count: inbred_scale[i] = 1.0'f32
+  var sample_n_called = newSeq[int](sample_count)
   var index_to_sample = newSeqOfCap[int](sample_count)
-  var batch_sum_x2: seq[float64]
   var batch_n_called: seq[int]
   let arena_ptr_proj = if result.final.autosomal_arena.len > 0:
       cast[ptr UncheckedArray[uint64]](unsafeAddr result.final.autosomal_arena[0])
@@ -552,17 +579,15 @@ proc q4_load_and_index(paths: seq[string], sites_path: string,
     let stop = min(sample_count, first + batch_size)
     let batch_len = stop - first
     var values = q4_standardized_batch(result.final, std_lut, first, stop,
-      batch_sum_x2, batch_n_called)
+      batch_n_called)
     if n_ancestry_pcs > 0 and arena_ptr_proj != nil:
-      # Subtract the shared ridge-LS ancestry component on called sites only
-      # and compute exact residual norm2 for inbreeding scaling.
+      # Subtract the shared ridge-LS ancestry component on called sites only.
       let val_ptr = values.toUnsafeView
       for local in 0 ..< batch_len:
         let sample_idx = first + local
         let u_off = sample_idx * n_ancestry_pcs
         let val_row = local * site_count_proj
         let base = sample_idx * 3 * stride_proj
-        var res_sum_x2 = 0.0'f64
         for w in 0 ..< stride_proj:
           let
             called = arena_ptr_proj[base + w] or arena_ptr_proj[base + stride_proj + w] or
@@ -579,19 +604,26 @@ proc q4_load_and_index(paths: seq[string], sites_path: string,
             for r in 0 ..< n_ancestry_pcs:
               adj += result.robust_model.u_scores[u_off + r].float64 *
                 result.robust_model.site_v[v_off + r].float64
-            let rv = val_ptr[val_row + s].float64 - adj
-            val_ptr[val_row + s] = rv.float32
-            res_sum_x2 += rv * rv
+            val_ptr[val_row + s] = (val_ptr[val_row + s].float64 - adj).float32
             m = m and (m - 1'u64)
-        batch_sum_x2[local] = res_sum_x2
     var projected = values * projection
     values = Tensor[float32]()
 
-    if inbreeding_adjust:
-      for local in 0 ..< batch_len:
-        let called = max(1, batch_n_called[local])
-        let sigma2 = batch_sum_x2[local] / called.float64
-        inbred_scale[first + local] = sqrt(clamp(sigma2, 1.0, 2.0)).float32
+    for local in 0 ..< batch_len:
+      let sample_idx = first + local
+      let called = batch_n_called[local]
+      sample_n_called[sample_idx] = called
+      if inbreeding_adjust and called > 0:
+        # Estimate 1 + F_i from calibrated / PC-adjusted expected heterozygosity
+        # (2 - N_het / H0_self), capturing both inbreeding and symmetric het
+        # dropout without inflation from residual ancestry mean shift.
+        let view = autosomal_views[sample_idx]
+        let h0_self = result.robust_model.joint_expected_het(view, view,
+          called, sample_idx, sample_idx)
+        if h0_self > 1e-6:
+          let n_het = q4_het_count(view, site_count_proj)
+          let one_plus_f = 2.0 - n_het.float64 / h0_self
+          inbred_scale[sample_idx] = sqrt(clamp(one_plus_f, 1.0, 2.0)).float32
 
     let proj_ptr = projected.toUnsafeView
     for sample in first ..< stop:
@@ -667,8 +699,12 @@ proc q4_load_and_index(paths: seq[string], sites_path: string,
       var all_clear = true
       for i in 0 ..< wanted:
         let nid = index_to_sample[directed[row_offset + i].int]
-        if directed_cos[row_offset + i] * inbred_scale[first] * inbred_scale[nid] <
-            one_sided_cosine_floor:
+        var eff_sat = directed_cos[row_offset + i] * inbred_scale[first] * inbred_scale[nid]
+        if eff_sat > 0.0'f32 and eff_sat < one_sided_cosine_floor and
+            eff_sat >= 0.5'f32 * one_sided_cosine_floor:
+          eff_sat *= q4_miss_scale(arena_ptr, arena_stride, first, nid,
+            site_count_proj, sample_n_called[first], sample_n_called[nid])
+        if eff_sat < one_sided_cosine_floor:
           all_clear = false
           break
       if all_clear:
@@ -685,7 +721,10 @@ proc q4_load_and_index(paths: seq[string], sites_path: string,
       let high = max(first, second)
       if reciprocal: result.reciprocal_count.inc
       let cosine = directed_cos[row_offset + i]
-      let eff_cosine = cosine * inbred_scale[low] * inbred_scale[high]
+      var eff_cosine = cosine * inbred_scale[low] * inbred_scale[high]
+      if eff_cosine >= 0.5'f32 * rescue_cosine_floor:
+        eff_cosine *= q4_miss_scale(arena_ptr, arena_stride, low, high,
+          site_count_proj, sample_n_called[low], sample_n_called[high])
       let one_sided = require_reciprocal and not reciprocal
       if eff_cosine >= direct_cosine_floor and
           (not one_sided or eff_cosine >= one_sided_cosine_floor):
@@ -863,12 +902,26 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
     rel.sample_a = loaded.final.samples[ids.first]
     rel.sample_b = loaded.final.samples[ids.second]
     let rr = rel.rel
+    var computed_robust = false
     if collect_anchors:
       if rr > q4_two_hop_anchor_rel and rel.n >= 100'u16 and
           loaded.final.gt_counts.high_quality(ids.first, check_hom_alts) and
           loaded.final.gt_counts.high_quality(ids.second, check_hom_alts):
-        anchors.q4_add_anchor(ids.first, ids.second, rr.float32)
-        anchors.q4_add_anchor(ids.second, ids.first, rr.float32)
+        # Gate two-hop anchors with robust_relatedness > 0.05 when available so
+        # contaminated hubs (high KING from excess hets, robust centered near 0)
+        # cannot pollute anchor lists while tolerating moderate H0 underestimate
+        # on true second-degree pairs.
+        rel.robust_rel = loaded.robust_model.robust_relatedness(
+          loaded.final.make_robust_view(ids.first),
+          loaded.final.make_robust_view(ids.second),
+          rel.n, rel.ibs0, rel.ibs2, rel.shared_hets, ids.first, ids.second)
+        computed_robust = true
+        if rel.robust_rel.classify == fcNan or
+            rel.robust_rel > q4_two_hop_anchor_robust_floor:
+          let anchor_w = if rel.robust_rel.classify == fcNan: rr.float32
+                         else: rel.robust_rel.float32
+          anchors.q4_add_anchor(ids.first, ids.second, anchor_w)
+          anchors.q4_add_anchor(ids.second, ids.first, anchor_w)
     if rr > 0.125:
       grouped.add((rel.sample_a, rel.sample_b, rr))
     var group_index = groups.binarySearch((rel.sample_a, rel.sample_b, -1.0),
@@ -885,14 +938,7 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
       sib_pairs.mgetOrPut(rel.sample_a, @[]).add(rel.sample_b)
       sib_pairs.mgetOrPut(rel.sample_b, @[]).add(rel.sample_a)
     elif rr > 0.96 and ibs_ratio < 0.005:
-      var specified_as_sibs = false
-      for group in groups:
-        if ((group.a == rel.sample_a and group.b == rel.sample_b) or
-            (group.b == rel.sample_a and group.a == rel.sample_b)) and
-            group.rel > 0.4:
-          specified_as_sibs = true
-          break
-      if specified_as_sibs and infer:
+      if expected > 0.4 and infer:
         sib_pairs.mgetOrPut(rel.sample_a, @[]).add(rel.sample_b)
         sib_pairs.mgetOrPut(rel.sample_b, @[]).add(rel.sample_a)
     elif rr > 0.2 and loaded.final.gt_counts.high_quality(ids.first,
@@ -903,10 +949,11 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
 
     let interesting = expected != -1 or rr > 0.05
     if interesting:
-      rel.robust_rel = loaded.robust_model.robust_relatedness(
-        loaded.final.make_robust_view(ids.first),
-        loaded.final.make_robust_view(ids.second),
-        rel.n, rel.ibs0, rel.ibs2, rel.shared_hets, ids.first, ids.second)
+      if not computed_robust:
+        rel.robust_rel = loaded.robust_model.robust_relatedness(
+          loaded.final.make_robust_view(ids.first),
+          loaded.final.make_robust_view(ids.second),
+          rel.n, rel.ibs0, rel.ibs2, rel.shared_hets, ids.first, ids.second)
       fh_tsv.write_line rel.tsv(expected)
       written_pairs.inc
       if write_html: rels.add(rel, max(0, expected))
