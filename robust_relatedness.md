@@ -40,7 +40,7 @@ Equivalently, the per-site term equals $\frac{1}{2}[g_a(2 - g_b) + (2 - g_a)g_b]
    - Randomized subspace iteration extracts up to 8 significant ancestry PCs ($\lambda > 4 \times \text{bulk mean}$). Each sample's PC scores are solved by ridge-regularized least squares over its **called sites only** so missing genotypes do not attenuate PC scores.
    - Clamped individual allele frequencies $p_{a,s}, p_{b,s} \in [0, 1]$ give per-site expected heterozygosity $H_{0,s}(a,b) = p_{a,s}(1 - p_{b,s}) + p_{b,s}(1 - p_{a,s})$, centering both same-ancestry and cross-ancestry unrelated pairs near `0`.
 3. **Pairwise `H0` scale calibration (homogeneous cohorts with `n_pcs == 0` and $\ge 10$ unrelated samples)**:
-   - When PCA does not retain any ancestry PCs (e.g. a single-ancestry cohort or `< 100` unrelated founders such as multi-generation pedigrees), `H0` is calibrated by the median pairwise ratio `(n + IBS0 - IBS2 + shared_hets) / (2 * H0)` across up to 60 unrelated samples (clamped to `[0.5, 1.5]`), guarded by a homogeneity check (`(p75 - p25) / med <= 0.05` and `(p95 - p05) / med <= 0.10`) so multi-ancestry cohorts below the 100-sample PCA threshold are not miscalibrated by cross-population pairs.
+   - When PCA does not retain any ancestry PCs (e.g. a single-ancestry cohort or `< 100` unrelated founders such as multi-generation pedigrees), `H0` is calibrated by the median pairwise ratio `(n + IBS0 - IBS2 + shared_hets) / (2 * H0)` across up to 60 unrelated samples (clamped to `[0.5, 1.5]`), guarded by both a double-centered random split-half correlation/amplitude check (requiring `H0 >= 10` per half across at least 45 pairs) and sampling-variance-scaled dispersion bounds so low-site-count homogeneous cohorts still calibrate while structured multi-ancestry cohorts below the 100-sample PCA threshold are rejected.
    - This removes global-panel AF mismatch (Wahlund effect) without finite-sample plug-in variance bias while preserving invariance to inbreeding and symmetric dropout.
 
 ## Usage, assumptions, and `NaN` cases
@@ -49,6 +49,6 @@ Equivalently, the per-site term equals $\frac{1}{2}[g_a(2 - g_b) + (2 - g_a)g_b]
   ```sh
   somalier relate --sites sites.hg38.vcf.gz extracted/*.somalier
   ```
-- `robust_relatedness` is **reporting-only**: it does not alter pair admission, `groups.tsv` family joining, or pedigree inference.
+- In exhaustive mode, `robust_relatedness` is **reporting-only**: it does not alter pair selection, `groups.tsv` family joining, or pedigree inference. In sparse Q4/HNSW mode (when built with `-d:somalier_usearch`), it additionally guards two-hop anchor selection against contaminated hubs (`robust_relatedness > 0.05` when finite) and keeps retrieved candidates with `robust_relatedness > 0.10` and sufficient joint expected heterozygosity (`H0 >= 20`) in `pairs.tsv` and HTML (without changing `groups.tsv` or pedigree inference).
 - **Reference-biased dropout** (where heterozygotes preferentially drop to `0/0` in both samples) shifts $\mathbb{E}[g]$ away from $2p$ and does not cancel.
 - Returns **`NaN`** (and `null` in HTML JSON) when `--sites` is omitted, when `-u/--unknown` is enabled, or when a pair has no jointly called polymorphic sites ($H_0 \le 10^{-6}$).
