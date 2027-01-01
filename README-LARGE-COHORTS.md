@@ -102,10 +102,15 @@ samples with sufficient call rate are available (falling back to `--sites`
 panel AFs otherwise). In expectation, individual inbreeding (`F > 0`) and
 allele-symmetric heterozygous dropout cancel out; reference-biased dropout and
 mismatched population AFs (when adaptive AF / ancestry PCs cannot be fit) do
-not cancel. `robust_relatedness` is informational only and does not change pair
-admission, grouping, or two-hop anchor selection. It reports `NaN` (serialized
-as `null` in HTML JSON) when `--sites` is omitted, when `-u/--unknown` is
-enabled, or when a pair has zero jointly called polymorphic sites (`H0 <= 1e-6`).
+not cancel. In sparse Q4 mode, `robust_relatedness` also guards two-hop anchor
+selection against contaminated hubs (`robust_relatedness > 0.05` when finite)
+and preserves retrieved high-inbreeding relatives whose KING score falls below
+`0.05` by writing scored candidates with `robust_relatedness > 0.10` and
+sufficient joint expected heterozygosity (`H0 >= 20`) to `pairs.tsv` and HTML
+(without changing pedigree inference or `groups.tsv`). It
+reports `NaN` (serialized as `null` in HTML JSON) when `--sites` is omitted,
+when `-u/--unknown` is enabled, or when a pair has zero jointly called
+polymorphic sites (`H0 <= 1e-6`).
 
 ## Compile-time configuration
 

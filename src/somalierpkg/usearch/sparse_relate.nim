@@ -16,6 +16,8 @@ const
   q4_projection_version = "splitmix64-rademacher-v1"
   q4_two_hop_anchor_rel = 0.20'f64
   q4_two_hop_anchor_robust_floor = 0.05'f64
+  q4_robust_report_floor = 0.10'f64
+  q4_robust_report_min_h0 = 20.0'f64
 
 type
   q4_rescue_window = object
@@ -903,6 +905,7 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
     rel.sample_b = loaded.final.samples[ids.second]
     let rr = rel.rel
     var computed_robust = false
+    var robust_h0 = 0.0
     if collect_anchors:
       if rr > q4_two_hop_anchor_rel and rel.n >= 100'u16 and
           loaded.final.gt_counts.high_quality(ids.first, check_hom_alts) and
@@ -911,10 +914,12 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
         # contaminated hubs (high KING from excess hets, robust centered near 0)
         # cannot pollute anchor lists while tolerating moderate H0 underestimate
         # on true second-degree pairs.
-        rel.robust_rel = loaded.robust_model.robust_relatedness(
+        let rob = loaded.robust_model.robust_relatedness_and_h0(
           loaded.final.make_robust_view(ids.first),
           loaded.final.make_robust_view(ids.second),
           rel.n, rel.ibs0, rel.ibs2, rel.shared_hets, ids.first, ids.second)
+        rel.robust_rel = rob.rel
+        robust_h0 = rob.h0
         computed_robust = true
         if rel.robust_rel.classify == fcNan or
             rel.robust_rel > q4_two_hop_anchor_robust_floor:
@@ -947,7 +952,20 @@ proc run_q4_relate(paths: seq[string], sites_path, groups_path,
       rel_gt_0p2.mgetOrPut(rel.sample_a, @[]).add(rel.sample_b)
       rel_gt_0p2.mgetOrPut(rel.sample_b, @[]).add(rel.sample_a)
 
-    let interesting = expected != -1 or rr > 0.05
+    var interesting = expected != -1 or rr > 0.05
+    if not interesting:
+      if not computed_robust:
+        let rob = loaded.robust_model.robust_relatedness_and_h0(
+          loaded.final.make_robust_view(ids.first),
+          loaded.final.make_robust_view(ids.second),
+          rel.n, rel.ibs0, rel.ibs2, rel.shared_hets, ids.first, ids.second)
+        rel.robust_rel = rob.rel
+        robust_h0 = rob.h0
+        computed_robust = true
+      if robust_h0 >= q4_robust_report_min_h0 and
+          rel.robust_rel.classify != fcNan and
+          rel.robust_rel > q4_robust_report_floor:
+        interesting = true
     if interesting:
       if not computed_robust:
         rel.robust_rel = loaded.robust_model.robust_relatedness(
