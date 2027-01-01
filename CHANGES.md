@@ -1,3 +1,9 @@
+v0.4.0
+======
++ fix `robust_relatedness` for cohorts where a contaminated sample sorted early by name and displaced most clean samples from the unrelated subset used to fit the model; values can change for some cohorts
++ document that contamination lowers `robust_relatedness` for truly related pairs (including duplicates), and its limits in small mixed-ancestry cohorts
++ correct docs on how inbreeding and allelic dropout bias KING `relatedness` (they lower it)
+
 v0.3.9
 ======
 + calibrate `robust_relatedness` `H0` scale on homogeneous/small cohorts (< 100 unrelateds) with split-half and dispersion guards against unmodeled population structure

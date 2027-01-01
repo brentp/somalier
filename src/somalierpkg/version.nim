@@ -1,1 +1,1 @@
-let somalierVersion* = "0.3.9"
+let somalierVersion* = "0.4.0"
