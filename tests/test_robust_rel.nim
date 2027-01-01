@@ -487,3 +487,45 @@ suite "robust relatedness":
         names[i] = "MIX_" & $i
       let fit = fit_robust_model(views, names, panel_afs, use_adaptive_af = true, max_pcs = 8)
       check abs(fit.h0_scale - 1.0) < 0.08
+
+  test "one contaminated sample does not evict clean samples from the unrelated subset":
+    # Low-level contamination turns homozygous sites where the contaminant differs
+    # into no-calls. That inflates KING against every clean sample, so the
+    # result must not depend on where the contaminated sample sorts by name.
+    proc next_u01(st: var uint64): float64 =
+      st = st * 6364136223846793005'u64 + 1442695040888963407'u64
+      float64(st shr 11) * (1.0 / float64(1'u64 shl 53))
+
+    # Enough sites that no clean pair crosses the KING cutoff by chance.
+    let n_sites = 10_000
+    let p_true = 0.30
+    var panel_afs = newSeq[float32](n_sites)
+    for s in 0 ..< n_sites: panel_afs[s] = 0.5'f32
+    for bad_name in ["A_CONTAM", "Z_CONTAM"]:
+      var state = 424242'u64
+      var raw_g = newSeq[seq[int8]](32) # 30 clean, 1 contaminated, 1 contaminant
+      for i in 0 ..< 32:
+        raw_g[i] = newSeq[int8](n_sites)
+        for s in 0 ..< n_sites:
+          let a = if next_u01(state) < p_true: 1 else: 0
+          let b = if next_u01(state) < p_true: 1 else: 0
+          raw_g[i][s] = (a + b).int8
+      for s in 0 ..< n_sites:
+        if raw_g[30][s] != 1 and raw_g[31][s] != raw_g[30][s]:
+          raw_g[30][s] = -1'i8
+
+      var cohort = newSeq[genotypes](31)
+      var views = newSeq[robust_genotype_view](31)
+      var names = newSeq[string](31)
+      for i in 0 ..< 31:
+        cohort[i] = make_genotypes(raw_g[i])
+        views[i] = cohort[i].to_robust_view
+        names[i] = if i == 30: bad_name else: "M_" & $i
+      check ibs_and_robust(init_robust_model(panel_afs), cohort[0], cohort[30]).king > 0.08
+
+      let unrel = select_unrelated_subset(views, names, n_sites)
+      check unrel.len == 30
+      check 30 notin unrel
+      let fit = fit_robust_model(views, names, panel_afs)
+      check abs(fit.h0_scale - 0.84) < 0.04
+      check abs(ibs_and_robust(fit, cohort[0], cohort[1]).robust) < 0.08

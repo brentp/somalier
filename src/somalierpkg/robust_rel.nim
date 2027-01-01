@@ -8,9 +8,7 @@
 ## heterozygous dropout cancel in expectation; reference-biased dropout and
 ## mismatched population AFs do not cancel.
 ##
-## Kept dependency-free (only stdlib + ./bitset) so exhaustive and sparse
-## relate share the exact same model and this module can be cherry-picked
-## independently of the large-cohort USearch code.
+## Kept dependency-free (only stdlib + ./bitset).
 
 import algorithm
 import bitops
@@ -94,12 +92,15 @@ proc init_robust_model*(afs: openArray[float32]): RobustModel =
   result.total_2pq = total
   result.h0_scale = 1.0
 
+proc word_valid_mask(w, site_count: int): uint64 {.inline.} =
+  ## Bits of 64-bit word `w` that hold real sites (clears padding in the last word).
+  let rem = site_count - (w shl 6)
+  if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+
 proc count_called_sites*(gt: robust_genotype_view, site_count: int): int {.inline.} =
   for w in 0 ..< gt.hom_ref.len:
     let
-      site_base = w shl 6
-      rem = site_count - site_base
-      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+      valid_mask = word_valid_mask(w, site_count)
       known = (gt.hom_ref.words[w] or gt.het.words[w] or gt.hom_alt.words[w]) and valid_mask
     result += countSetBits(known)
 
@@ -108,9 +109,7 @@ proc autosomal_king_pair*(a, b: robust_genotype_view,
   var shared_hets, ibs0, het_ab, joint_cnt: int
   for w in 0 ..< a.hom_ref.len:
     let
-      site_base = w shl 6
-      rem = site_count - site_base
-      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+      valid_mask = word_valid_mask(w, site_count)
       a0 = a.hom_ref.words[w] and valid_mask
       a1 = a.het.words[w] and valid_mask
       a2 = a.hom_alt.words[w] and valid_mask
@@ -128,7 +127,8 @@ proc autosomal_king_pair*(a, b: robust_genotype_view,
 proc select_unrelated_subset*(views: openArray[robust_genotype_view],
     sample_names: openArray[string], site_count: int): seq[int] =
   ## Deterministic mutually-unrelated subset (KING-robust < 0.08) from up to
-  ## `robust_unrelated_max_subsample` samples ordered by sample name.
+  ## `robust_unrelated_max_subsample` samples chosen by sample name, then added
+  ## greedily from fewest to most KING conflicts.
   ## Excludes blank / low-call-rate samples relative to the cohort's typical
   ## called-site count (so exome/RNA-seq cohorts covering < 50% of the sites VCF
   ## still qualify) and non-comparable pairs.
@@ -166,17 +166,37 @@ proc select_unrelated_subset*(views: openArray[robust_genotype_view],
     if pair[1] >= min_sample_called:
       sub.add(pair[0])
 
-  result = newSeqOfCap[int](sub.len)
-  for candidate in sub:
-    var related = false
-    for kept in result:
-      let kp = autosomal_king_pair(views[candidate], views[kept], site_count)
+  # Visit samples with the fewest conflicts first (ties stay in sample-name
+  # order). Contamination inflates KING against most of the cohort, so in plain
+  # name order one early contaminated sample would evict nearly every clean one.
+  let m = sub.len
+  var conflicts = newSeq[bool](m * m)
+  var order_by_conflicts = newSeq[(int, int)](m) # (conflict count, index in sub)
+  for i in 0 ..< m: order_by_conflicts[i] = (0, i)
+  for i in 0 ..< m:
+    for j in i + 1 ..< m:
+      let kp = autosomal_king_pair(views[sub[i]], views[sub[j]], site_count)
       if kp.joint < min_joint or kp.het_ab == 0 or
           kp.rel >= robust_unrelated_king_cutoff:
+        conflicts[i * m + j] = true
+        conflicts[j * m + i] = true
+        order_by_conflicts[i][0].inc
+        order_by_conflicts[j][0].inc
+  order_by_conflicts.sort
+
+  var kept = newSeqOfCap[int](m)
+  for entry in order_by_conflicts:
+    let candidate = entry[1]
+    var related = false
+    for k in kept:
+      if conflicts[candidate * m + k]:
         related = true
         break
     if not related:
-      result.add(candidate)
+      kept.add(candidate)
+
+  result = newSeqOfCap[int](kept.len)
+  for k in kept: result.add(sub[k])
 
 proc next_splitmix64_local(state: var uint64): uint64 {.inline.} =
   state += 0x9e3779b97f4a7c15'u64
@@ -289,8 +309,7 @@ proc compute_sample_pc_score*(m: RobustModel, gt: robust_genotype_view,
   for w in 0 ..< gt.hom_ref.len:
     let
       site_base = w shl 6
-      rem = site_count - site_base
-      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+      valid_mask = word_valid_mask(w, site_count)
     var m0 = gt.hom_ref.words[w] and valid_mask
     while m0 != 0'u64:
       let bit = countTrailingZeroBits(m0)
@@ -330,8 +349,7 @@ proc compute_sample_pc_score*(m: RobustModel, gt: robust_genotype_view,
     for w in 0 ..< gt.hom_ref.len:
       let
         site_base = w shl 6
-        rem = site_count - site_base
-        valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+        valid_mask = word_valid_mask(w, site_count)
       var cm = (gt.hom_ref.words[w] or gt.het.words[w] or gt.hom_alt.words[w]) and valid_mask
       while cm != 0'u64:
         let bit = countTrailingZeroBits(cm)
@@ -346,8 +364,7 @@ proc compute_sample_pc_score*(m: RobustModel, gt: robust_genotype_view,
     for w in 0 ..< gt.hom_ref.len:
       let
         site_base = w shl 6
-        rem = site_count - site_base
-        valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+        valid_mask = word_valid_mask(w, site_count)
       var mm = (not (gt.hom_ref.words[w] or gt.het.words[w] or gt.hom_alt.words[w])) and valid_mask
       while mm != 0'u64:
         let bit = countTrailingZeroBits(mm)
@@ -395,8 +412,7 @@ proc fit_robust_model*(views: openArray[robust_genotype_view],
       for w in 0 ..< gt.hom_ref.len:
         let
           site_base = w shl 6
-          rem = site_count - site_base
-          valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+          valid_mask = word_valid_mask(w, site_count)
           w0 = gt.hom_ref.words[w] and valid_mask
           w1 = gt.het.words[w] and valid_mask
           w2 = gt.hom_alt.words[w] and valid_mask
@@ -442,8 +458,7 @@ proc fit_robust_model*(views: openArray[robust_genotype_view],
     for w in 0 ..< gt.hom_ref.len:
       let
         site_base = w shl 6
-        rem = site_count - site_base
-        valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+        valid_mask = word_valid_mask(w, site_count)
       var m0 = gt.hom_ref.words[w] and valid_mask
       while m0 != 0'u64:
         let bit = countTrailingZeroBits(m0)
@@ -635,8 +650,7 @@ proc joint_expected_het*(m: RobustModel, first_gt, second_gt: robust_genotype_vi
           first_known = first_gt.hom_ref.words[w] or first_gt.het.words[w] or first_gt.hom_alt.words[w]
           second_known = second_gt.hom_ref.words[w] or second_gt.het.words[w] or second_gt.hom_alt.words[w]
           site_base = w shl 6
-          rem = site_count - site_base
-          valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+          valid_mask = word_valid_mask(w, site_count)
         var joint = first_known and second_known and valid_mask
         while joint != 0'u64:
           let bit = countTrailingZeroBits(joint)
@@ -650,8 +664,7 @@ proc joint_expected_het*(m: RobustModel, first_gt, second_gt: robust_genotype_vi
           first_known = first_gt.hom_ref.words[w] or first_gt.het.words[w] or first_gt.hom_alt.words[w]
           second_known = second_gt.hom_ref.words[w] or second_gt.het.words[w] or second_gt.hom_alt.words[w]
           site_base = w shl 6
-          rem = site_count - site_base
-          valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+          valid_mask = word_valid_mask(w, site_count)
         var missing = (not (first_known and second_known)) and valid_mask
         while missing != 0'u64:
           let bit = countTrailingZeroBits(missing)
@@ -678,8 +691,7 @@ proc joint_expected_het*(m: RobustModel, first_gt, second_gt: robust_genotype_vi
         first_known = first_gt.hom_ref.words[w] or first_gt.het.words[w] or first_gt.hom_alt.words[w]
         second_known = second_gt.hom_ref.words[w] or second_gt.het.words[w] or second_gt.hom_alt.words[w]
         site_base = w shl 6
-        rem = site_count - site_base
-        valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+        valid_mask = word_valid_mask(w, site_count)
       var joint = first_known and second_known and valid_mask
       if joint == valid_mask:
         let site_end = min(site_base + 64, site_count)
@@ -704,8 +716,7 @@ proc joint_expected_het*(m: RobustModel, first_gt, second_gt: robust_genotype_vi
       first_known = first_gt.hom_ref.words[w] or first_gt.het.words[w] or first_gt.hom_alt.words[w]
       second_known = second_gt.hom_ref.words[w] or second_gt.het.words[w] or second_gt.hom_alt.words[w]
       site_base = w shl 6
-      rem = site_count - site_base
-      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+      valid_mask = word_valid_mask(w, site_count)
     var joint = first_known and second_known and valid_mask
     while joint != 0'u64:
       let bit = countTrailingZeroBits(joint)
@@ -749,8 +760,7 @@ proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_vie
   for w in 0 ..< n_words:
     let
       site_base = w shl 6
-      rem = site_count - site_base
-      valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+      valid_mask = word_valid_mask(w, site_count)
       ma = next_splitmix64_local(mask_state) and valid_mask
       mb = (not ma) and valid_mask
     half_a_mask[w] = ma
@@ -785,9 +795,7 @@ proc calibrate_h0_scale(m: var RobustModel, views: openArray[robust_genotype_vie
       var sh_o = 0
       for w in 0 ..< n_words:
         let
-          site_base = w shl 6
-          rem = site_count - site_base
-          valid_mask = if rem >= 64: high(uint64) else: (1'u64 shl rem) - 1'u64
+          valid_mask = word_valid_mask(w, site_count)
           a0 = va.hom_ref.words[w] and valid_mask
           a1 = va.het.words[w] and valid_mask
           a2 = va.hom_alt.words[w] and valid_mask
