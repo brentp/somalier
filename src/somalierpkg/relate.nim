@@ -237,20 +237,27 @@ proc write(grouped: seq[pair], output_prefix: string) =
 
 proc add_ped_samples(grouped: var seq[pair], samples: seq[Sample],
     sample_names: seq[string]) =
-  ## samples were parsed from ped. we iterate over them and add any pair where both samples are in sample_names
+  ## samples were parsed from ped. Group by family_id first so large cohorts
+  ## stay O(sum |fam|^2) instead of quadratic across all samples.
   if samples.len == 0: return
-  var ss = initHashSet[string]()
-  for s in sample_names: ss.incl(s) # use a set for better lookup.
-  for i, sampleA in samples[0..<samples.high]:
-    if sampleA.id notin ss: continue
-    for j, sampleB in samples[i + 1..samples.high]:
-      if sampleB.id notin ss: continue
-      var rel = sampleA.relatedness(sampleB)
-      if rel <= 0: continue
-      if sampleA.id < sampleB.id:
-        grouped.add((sampleA.id, sampleB.id, rel))
-      else:
-        grouped.add((sampleB.id, sampleA.id, rel))
+  var ss = initHashSet[string](sample_names.len)
+  for s in sample_names: ss.incl(s)
+  var by_fam = initTable[string, seq[Sample]]()
+  for s in samples:
+    if s.id in ss:
+      by_fam.mgetOrPut(s.family_id, @[]).add(s)
+  for fam_samples in by_fam.values:
+    if fam_samples.len < 2: continue
+    for i in 0 ..< fam_samples.high:
+      let sampleA = fam_samples[i]
+      for j in (i + 1) .. fam_samples.high:
+        let sampleB = fam_samples[j]
+        var rel = sampleA.relatedness(sampleB)
+        if rel <= 0: continue
+        if sampleA.id < sampleB.id:
+          grouped.add((sampleA.id, sampleB.id, rel))
+        else:
+          grouped.add((sampleB.id, sampleA.id, rel))
 
 
 proc readGroups(path: string, existing_groups: var seq[pair]): seq[pair] =
@@ -1075,7 +1082,7 @@ proc add_prefixed_samples(groups: var seq[pair], samples: seq[string],
     if names.len < 2: continue
     for i in 0..<names.high:
       let A = names[i]
-      for j in 1..names.high:
+      for j in (i + 1)..names.high:
         let B = names[j]
         if A < B:
           groups.add((A, B, 1.0))
@@ -1283,14 +1290,7 @@ proc rel_main*() =
       sib_pairs.mgetOrPut(rel.sample_b, @[]).add(rel.sample_a)
 
     elif rr > 0.96 and rel.ibs0.float / rel.ibs2.float < 0.005:
-      # this should be rare so we do a linear search
-      var sibs = false;
-      for pair in groups:
-        if (pair.a == rel.sample_a and pair.b == rel.sample_b) or (pair.b ==
-            rel.sample_a and pair.a == rel.sample_b):
-          if pair.rel > 0.4:
-            sibs = true
-          break
+      let sibs = expected_relatedness > 0.4
       if not sibs:
         if opts.infer:
           stderr.write_line &"[somalier] apparent identical twins or sample duplicate found with {rel.sample_a} and {rel.sample_b} NOT assuming siblings"
