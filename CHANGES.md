@@ -1,3 +1,10 @@
+v0.3.9
+======
++ calibrate `robust_relatedness` `H0` scale on homogeneous/small cohorts (< 100 unrelateds) with split-half and dispersion guards against unmodeled population structure
++ speed up `relate` pedigree handling by grouping `--ped` pairs by family (`O(sum |fam|^2)`) and replacing the linear duplicate-sibling scan with an `O(1)` lookup
++ fix duplicate/self-pair generation in `--sample-prefix` groups with >= 3 samples
++ add `robust_relatedness.md` documentation
+
 v0.3.8
 ======
 + `relate` now outputs `robust_relatedness` in `pairs.tsv` and as an axis choice in the interactive HTML relatedness plot (inbreeding-, symmetric-dropout-, contamination-, and ancestry-robust relatedness; requires `--sites`)
